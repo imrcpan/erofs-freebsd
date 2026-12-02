@@ -1055,6 +1055,53 @@ erofs_read_demand_pair(struct erofs_sb_info *sbi, erofs_off_t off, void **bufp)
 	return (error);
 }
 
+/* A full flat, aligned run: consume the first page before trying the pair. */
+static int
+erofs_read_suffix_pair(struct erofs_sb_info *sbi, erofs_off_t off, void **bufp)
+{
+	struct erofs_device_info *dif = &sbi->dif0;
+	const size_t len = 3 * PAGE_SIZE;
+	struct buf *bp;
+	erofs_off_t device_off;
+	char *data;
+	void *pair;
+	int error;
+
+	*bufp = NULL;
+	/* Validate all three pages, including off + PAGE_SIZE, before I/O. */
+	error = erofs_device_span(sbi, dif, dif->blocks, off, len, &device_off);
+	if (error != 0)
+		return (error);
+	/* A buffer header is only a hint; the ordinary read rechecks it. */
+	if (incore(&dif->devvp->v_bufobj, btodb(device_off + 2 * PAGE_SIZE)) !=
+	    NULL)
+		return (erofs_read_physical(sbi, 0, off, len, bufp));
+	data = malloc(len, M_EROFS, M_WAITOK);
+	error = bread(dif->devvp, btodb(device_off), PAGE_SIZE, NOCRED, &bp);
+	if (error != 0)
+		goto fail;
+	if (!buf_mapped(bp) || bp->b_data == NULL || bp->b_resid < 0 ||
+	    bp->b_resid > bp->b_bcount ||
+	    (uintmax_t)(bp->b_bcount - bp->b_resid) < PAGE_SIZE)
+		error = EIO;
+	else
+		memcpy(data, bp->b_data, PAGE_SIZE);
+	brelse(bp);
+	if (error != 0)
+		goto fail;
+
+	error = erofs_read_demand_pair(sbi, off + PAGE_SIZE, &pair);
+	if (error != 0)
+		goto fail;
+	memcpy(data + PAGE_SIZE, pair, 2 * PAGE_SIZE);
+	erofs_brelse(pair);
+	*bufp = data;
+	return (0);
+fail:
+	free(data, M_EROFS);
+	return (error);
+}
+
 static int
 erofs_read_onebuf(struct erofs_sb_info *sbi, erofs_off_t off, size_t len,
     struct uio *uio)
@@ -1174,13 +1221,18 @@ erofs_read_uio(struct vnode *vp, struct uio *uio, bool buffered)
 			error = erofs_read_metadata_range(sbi, vi->nid,
 			    physical, want, &buf);
 		} else {
-			if (demand_pair && want == 2 * PAGE_SIZE &&
+			if (demand_pair &&
+			    (want == 2 * PAGE_SIZE || want == 3 * PAGE_SIZE) &&
 			    map.m_flags == EROFS_MAP_MAPPED &&
 			    map.m_deviceid == 0 &&
-			    ((physical | sbi->dif0.fsoff) & PAGE_MASK) == 0)
-				error = erofs_read_demand_pair(sbi, physical,
-				    &blk);
-			else
+			    ((physical | sbi->dif0.fsoff) & PAGE_MASK) == 0) {
+				if (want == 3 * PAGE_SIZE)
+					error = erofs_read_suffix_pair(sbi,
+					    physical, &blk);
+				else
+					error = erofs_read_demand_pair(sbi,
+					    physical, &blk);
+			} else
 				error = erofs_read_physical(sbi, map.m_deviceid,
 				    physical, want, &blk);
 		}
