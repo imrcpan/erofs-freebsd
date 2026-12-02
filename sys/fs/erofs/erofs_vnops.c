@@ -23,6 +23,7 @@
 
 #ifdef UFS_ACL
 #include <sys/acl.h>
+#include <sys/priv.h>
 #endif
 
 #include <vm/vm.h>
@@ -65,6 +66,45 @@ static vop_setacl_t erofs_setacl;
 /* vop_fhtovp removed in FreeBSD 15.0 */
 static vop_vptofh_t erofs_vptofh;
 
+#ifdef UFS_ACL
+/* Check a mode-derived ACL without allocating its three entries. */
+static int
+erofs_access_acl_mode(struct vnode *vp, const struct erofs_inode *vi,
+    accmode_t accmode, struct ucred *cred)
+{
+	accmode_t granted;
+	mode_t mode;
+
+	if (!test_opt(&MTOE(vp->v_mount)->opt, POSIX_ACL))
+		return (EOPNOTSUPP);
+
+	/* Match the eager privilege checks of vaccess_acl_posix1e(). */
+	granted = 0;
+	mode = vi->mode;
+	if ((accmode & VEXEC) != 0) {
+		if (vp->v_type == VDIR) {
+			if (priv_check_cred(cred, PRIV_VFS_LOOKUP) == 0)
+				granted |= VEXEC;
+		} else if ((mode & (S_IXUSR | S_IXGRP | S_IXOTH)) != 0 &&
+		    priv_check_cred(cred, PRIV_VFS_EXEC) == 0) {
+			granted |= VEXEC;
+		}
+	}
+	if ((accmode & VREAD) != 0 && priv_check_cred(cred, PRIV_VFS_READ) == 0)
+		granted |= VREAD;
+
+	if (cred->cr_uid == vi->uid)
+		mode >>= 6;
+	else if (groupmember(vi->gid, cred))
+		mode >>= 3;
+	if ((mode & S_IXOTH) != 0)
+		granted |= VEXEC;
+	if ((mode & S_IROTH) != 0)
+		granted |= VREAD;
+	return ((accmode & granted) == accmode ? 0 : EACCES);
+}
+#endif
+
 /*
  * Access check: data nodes are read-only, but device/FIFO nodes are not
  * denied writes.
@@ -100,6 +140,11 @@ erofs_access(struct vop_access_args *ap)
 	if ((vp->v_mount->mnt_flag & MNT_ACLS) == 0)
 		return (vaccess(vp->v_type, vi->mode & ALLPERMS, vi->uid,
 		    vi->gid, accmode, ap->a_cred));
+
+	if (vi->xattr_isize == 0 &&
+	    (vp->v_type == VDIR || vp->v_type == VREG) &&
+	    (accmode & ~(VREAD | VEXEC)) == 0)
+		return (erofs_access_acl_mode(vp, vi, accmode, ap->a_cred));
 
 	acl = acl_alloc(M_WAITOK);
 	error = erofs_get_acl(vp, ACL_TYPE_ACCESS, acl);
