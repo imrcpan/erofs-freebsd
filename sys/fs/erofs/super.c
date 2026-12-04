@@ -498,17 +498,25 @@ erofs_set_acl_state(struct erofs_sb_info *sbi, bool enabled)
 	struct mount *mp;
 
 	mp = sbi->mnt;
-	if (enabled) {
-		set_opt(&sbi->opt, POSIX_ACL);
-		MNT_ILOCK(mp);
+	MNT_ILOCK(mp);
+	if (enabled)
 		mp->mnt_flag |= MNT_ACLS;
-		MNT_IUNLOCK(mp);
-	} else {
-		MNT_ILOCK(mp);
+	else
 		mp->mnt_flag &= ~MNT_ACLS;
-		MNT_IUNLOCK(mp);
+	/*
+	 * The fast path only looks at mode bits, so it must stay off when an
+	 * ACL or a union layer can grant traversal.  This races with lookups
+	 * in flight, as it does for FFS.
+	 */
+	if ((mp->mnt_flag & (MNT_ACLS | MNT_NFS4ACLS | MNT_UNION)) == 0)
+		mp->mnt_kern_flag |= MNTK_FPLOOKUP;
+	else
+		mp->mnt_kern_flag &= ~MNTK_FPLOOKUP;
+	MNT_IUNLOCK(mp);
+	if (enabled)
+		set_opt(&sbi->opt, POSIX_ACL);
+	else
 		clear_opt(&sbi->opt, POSIX_ACL);
-	}
 }
 
 struct erofs_device_handle {
@@ -1310,6 +1318,10 @@ erofs_mountfs(struct erofs_device_info *primary, struct mount *mp,
 	mp->mnt_kern_flag |= MNTK_LOOKUP_SHARED | MNTK_EXTENDED_SHARED |
 	    MNTK_USES_BCACHE;
 	MNT_IUNLOCK(mp);
+	/* erofs_set_acl_state() below is what sets the flag. */
+	if ((mp->mnt_kern_flag & MNTK_FPLOOKUP) != 0)
+		panic("MNTK_FPLOOKUP set on mount %p when it should not be",
+		    mp);
 	erofs_set_xattr_state(sbi, xattr_user_enabled);
 	erofs_set_acl_state(sbi, acl_enabled);
 	error = erofs_register_sysfs(sbi);
@@ -1554,9 +1566,10 @@ erofs_fhtovp(struct mount *mp, struct fid *fhp, int flags, struct vnode **vpp)
 }
 
 static struct vfsops erofs_vfsops = {
+	.vfs_cachedroot = erofs_root,
 	.vfs_fhtovp = erofs_fhtovp,
 	.vfs_mount = erofs_mount,
-	.vfs_root = erofs_root,
+	.vfs_root = vfs_cache_root,
 	.vfs_statfs = erofs_statfs,
 	.vfs_unmount = erofs_unmount,
 	.vfs_vget = erofs_vget,
