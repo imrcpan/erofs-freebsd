@@ -1304,12 +1304,7 @@ erofs_mountfs(struct erofs_device_info *primary, struct mount *mp,
 		goto fail;
 
 	mp->mnt_data = sbi;
-	if (sbi->dif0.source_kind == EROFS_SOURCE_FILE)
-		vfs_getnewfsid(mp);
-	else {
-		mp->mnt_stat.f_fsid.val[0] = dev2udev(sbi->dif0.devvp->v_rdev);
-		mp->mnt_stat.f_fsid.val[1] = mp->mnt_vfc->vfc_typenum;
-	}
+	vfs_getnewfsid(mp);
 	MNT_ILOCK(mp);
 	mp->mnt_flag |= MNT_LOCAL | MNT_RDONLY;
 	mp->mnt_kern_flag |= MNTK_LOOKUP_SHARED | MNTK_EXTENDED_SHARED |
