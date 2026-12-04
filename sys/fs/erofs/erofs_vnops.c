@@ -9,6 +9,7 @@
 #include <sys/extattr.h>
 #include <sys/filio.h>
 #include <sys/fnv_hash.h>
+#include <sys/kernel.h>
 #include <sys/libkern.h>
 #include <sys/limits.h>
 #include <sys/lock.h>
@@ -16,6 +17,7 @@
 #include <sys/proc.h>
 #include <sys/rwlock.h>
 #include <sys/sf_buf.h>
+#include <sys/smr.h>
 #include <sys/stat.h>
 #include <sys/unistd.h>
 #include <sys/vmmeter.h>
@@ -27,6 +29,7 @@
 #endif
 
 #include <vm/vm.h>
+#include <vm/uma.h>
 #include <vm/vm_object.h>
 #include <vm/vm_page.h>
 #include <vm/vm_pager.h>
@@ -37,6 +40,7 @@
 
 static vop_inactive_t erofs_inactive;
 static vop_reclaim_t erofs_reclaim;
+static vop_fplookup_vexec_t erofs_fplookup_vexec;
 
 static vop_readdir_t erofs_readdir;
 static vop_readlink_t erofs_readlink;
@@ -65,6 +69,30 @@ static vop_setacl_t erofs_setacl;
 
 /* vop_fhtovp removed in FreeBSD 15.0 */
 static vop_vptofh_t erofs_vptofh;
+
+static uma_zone_t erofs_inode_zone;
+VFS_SMR_DECLARE;
+
+static void
+erofs_inode_zone_init(void *arg __unused)
+{
+	erofs_inode_zone = uma_zcreate("erofs inode",
+	    sizeof(struct erofs_inode), NULL, NULL, NULL, NULL, UMA_ALIGN_PTR,
+	    0);
+	VFS_SMR_ZONE_SET(erofs_inode_zone);
+}
+
+static void
+erofs_inode_zone_fini(void *arg __unused)
+{
+	uma_zdestroy(erofs_inode_zone);
+	erofs_inode_zone = NULL;
+}
+
+SYSINIT(erofs_inode_zone, SI_SUB_VFS, SI_ORDER_FIRST, erofs_inode_zone_init,
+    NULL);
+SYSUNINIT(erofs_inode_zone, SI_SUB_VFS, SI_ORDER_FIRST, erofs_inode_zone_fini,
+    NULL);
 
 #ifdef UFS_ACL
 /* Check a mode-derived ACL without allocating its three entries. */
@@ -760,10 +788,10 @@ erofs_vget_raw(struct mount *mp, erofs_nid_t nid, int flags, struct vnode **vpp)
 		return (error);
 
 	sbi = MTOE(mp);
-	vi = malloc(sizeof(*vi), M_EROFS, M_WAITOK | M_ZERO);
+	vi = uma_zalloc_smr(erofs_inode_zone, M_WAITOK | M_ZERO);
 	error = getnewvnode("erofs", mp, &erofs_vnodeops, &vp);
 	if (error != 0) {
-		free(vi, M_EROFS);
+		uma_zfree_smr(erofs_inode_zone, vi);
 		*vpp = NULL;
 		return (error);
 	}
@@ -772,7 +800,7 @@ erofs_vget_raw(struct mount *mp, erofs_nid_t nid, int flags, struct vnode **vpp)
 	lockmgr(vp->v_vnlock, LK_EXCLUSIVE, NULL);
 	error = insmntque(vp, mp);
 	if (error != 0) {
-		free(vi, M_EROFS);
+		uma_zfree_smr(erofs_inode_zone, vi);
 		*vpp = NULL;
 		return (error);
 	}
@@ -830,9 +858,9 @@ erofs_reclaim(struct vop_reclaim_args *ap)
 	vi = VTOE(vp);
 	if (vi != NULL) {
 		vfs_hash_remove(vp);
-		erofs_xattr_cache_fini(MTOE(vp->v_mount), vi);
-		free(vi, M_EROFS);
 		vp->v_data = NULL;
+		erofs_xattr_cache_fini(MTOE(vp->v_mount), vi);
+		uma_zfree_smr(erofs_inode_zone, vi);
 	}
 	return (0);
 }
@@ -852,6 +880,26 @@ erofs_vptofh(struct vop_vptofh_args *ap)
 	efid.gen = vi->generation;
 	memcpy(ap->a_fhp, &efid, sizeof(efid));
 	return (0);
+}
+
+static int
+erofs_fplookup_vexec(struct vop_fplookup_vexec_args *ap)
+{
+	struct erofs_inode *vi;
+	struct ucred *cred;
+	mode_t all_x, mode;
+
+	vi = vn_load_v_data_smr(ap->a_vp);
+	if (__predict_false(vi == NULL))
+		return (EAGAIN);
+
+	all_x = S_IXUSR | S_IXGRP | S_IXOTH;
+	mode = atomic_load_short(&vi->mode);
+	if (__predict_true((mode & all_x) == all_x))
+		return (0);
+
+	cred = ap->a_cred;
+	return (vaccess_vexec_smr(mode, vi->uid, vi->gid, cred));
 }
 
 struct vop_vector erofs_vnodeops = {
@@ -887,6 +935,8 @@ struct vop_vector erofs_vnodeops = {
 #endif
 
 	.vop_vptofh = erofs_vptofh,
+	.vop_fplookup_vexec = erofs_fplookup_vexec,
+	.vop_fplookup_symlink = VOP_EAGAIN,
 };
 VFS_VOP_VECTOR_REGISTER(erofs_vnodeops);
 
@@ -911,5 +961,7 @@ struct vop_vector erofs_fifoops = {
 	.vop_setattr = erofs_setattr,
 	.vop_setextattr = erofs_setextattr,
 	.vop_vptofh = erofs_vptofh,
+	.vop_fplookup_vexec = VOP_EAGAIN,
+	.vop_fplookup_symlink = VOP_EAGAIN,
 };
 VFS_VOP_VECTOR_REGISTER(erofs_fifoops);
