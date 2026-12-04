@@ -919,7 +919,7 @@ erofs_read_data_readahead(struct erofs_sb_info *sbi, struct erofs_inode *vi,
 }
 
 static bool
-erofs_pair_child(struct buf *bp, off_t off)
+erofs_demand_child_ok(struct buf *bp, off_t off)
 {
 	const int reject_flags = B_CACHE | B_DELWRI | B_INVAL | B_MANAGED |
 	    B_RELBUF | B_NOCACHE;
@@ -939,57 +939,75 @@ erofs_pair_child(struct buf *bp, off_t off)
 }
 
 static void
-erofs_pair_release(struct buf *bp)
+erofs_demand_child_release(struct buf *bp)
 {
+	if (bp == NULL)
+		return;
 	/* An unfilled non-VMIO header must not be mistaken for a hit. */
-	if (bp != NULL && (bp->b_flags & (B_VMIO | B_CACHE)) == 0)
+	if ((bp->b_flags & (B_VMIO | B_CACHE)) == 0)
 		bp->b_flags |= B_INVAL;
 	brelse(bp);
 }
 
 static int
-erofs_read_demand_pair_locked(struct erofs_sb_info *sbi, erofs_off_t off,
-    void **bufp)
+erofs_read_demand_pages_locked(struct erofs_sb_info *sbi, erofs_off_t off,
+    size_t len, void **bufp)
 {
 	struct erofs_device_info *dif = &sbi->dif0;
-	const int len = 2 * PAGE_SIZE;
-	struct buf *bp, *child[2] = { NULL, NULL };
+	struct buf *bp, *child[3] = { NULL };
 	struct vnode *vp = dif->devvp;
 	vm_page_t m;
-	erofs_off_t device_off;
-	daddr_t first, second;
+	erofs_off_t child_off, device_off;
+	daddr_t first;
 	char *data;
-	int busy, error, i;
+	int busy, error, i, j, npages;
 	bool eligible;
 
 	ASSERT_VOP_LOCKED(vp, __func__);
+	if (len != 2 * PAGE_SIZE && len != 3 * PAGE_SIZE)
+		return (EJUSTRETURN);
+	npages = len / PAGE_SIZE;
 	error = erofs_device_span(sbi, dif, dif->blocks, off, len, &device_off);
 	if (error != 0)
 		return (error);
 	if (vp->v_object == NULL)
 		return (EJUSTRETURN);
 	first = btodb(device_off);
-	second = btodb(device_off + PAGE_SIZE);
-	/* Never wait for the second buffer while holding the first. */
-	bp = getblk(vp, second, PAGE_SIZE, 0, 0, 0);
-	eligible = erofs_pair_child(bp, device_off + PAGE_SIZE);
-	erofs_pair_release(bp);
-	if (!eligible)
+	/* A buffer header is only a hint; the read below rechecks it. */
+	if (npages == 3 &&
+	    incore(&vp->v_bufobj, btodb(device_off + 2 * PAGE_SIZE)) != NULL)
 		return (EJUSTRETURN);
+	/* Never wait for a sibling buffer while holding another. */
+	for (i = 1; i < npages; i++) {
+		child_off = device_off + i * PAGE_SIZE;
+		bp = getblk(vp, btodb(child_off), PAGE_SIZE, 0, 0, 0);
+		eligible = erofs_demand_child_ok(bp, child_off);
+		erofs_demand_child_release(bp);
+		if (!eligible)
+			return (EJUSTRETURN);
+	}
 
 	data = malloc(len, M_EROFS, M_WAITOK);
 	error = EJUSTRETURN;
 	busy = 0;
 	child[0] = getblk(vp, first, PAGE_SIZE, 0, 0, 0);
-	if (!erofs_pair_child(child[0], device_off))
+	if (!erofs_demand_child_ok(child[0], device_off))
 		goto out;
-	child[1] = getblk(vp, second, PAGE_SIZE, 0, 0,
-	    GB_NOCREAT | GB_LOCK_NOWAIT | GB_UNMAPPED);
-	if (!erofs_pair_child(child[1], device_off + PAGE_SIZE) ||
-	    child[0]->b_pages[0] == child[1]->b_pages[0])
-		goto out;
-	for (i = 0; i < 2; i++) {
+	for (i = 1; i < npages; i++) {
+		child_off = device_off + i * PAGE_SIZE;
+		child[i] = getblk(vp, btodb(child_off), PAGE_SIZE, 0, 0,
+		    GB_NOCREAT | GB_LOCK_NOWAIT | GB_UNMAPPED);
+		if (!erofs_demand_child_ok(child[i], child_off))
+			goto out;
+	}
+	for (i = 0; i < npages; i++) {
 		m = child[i]->b_pages[0];
+		if (m == NULL)
+			goto out;
+		for (j = 0; j < i; j++) {
+			if (m == child[j]->b_pages[0])
+				goto out;
+		}
 		if (!vm_page_tryxbusy(m))
 			goto out;
 		busy++;
@@ -1016,8 +1034,8 @@ erofs_read_demand_pair_locked(struct erofs_sb_info *sbi, erofs_off_t off,
 	pbrelvp(bp);
 	uma_zfree(pbuf_zone, bp);
 	if (error == 0) {
-		/* Mark both pages valid before unbusying either. */
-		for (i = 0; i < 2; i++) {
+		/* Publish all children before unbusying any page. */
+		for (i = 0; i < npages; i++) {
 			memcpy(child[i]->b_data, data + i * PAGE_SIZE,
 			    PAGE_SIZE);
 			vm_page_valid(child[i]->b_pages[0]);
@@ -1030,8 +1048,8 @@ out:
 		busy--;
 		vm_page_xunbusy(child[busy]->b_pages[0]);
 	}
-	erofs_pair_release(child[1]);
-	erofs_pair_release(child[0]);
+	for (i = npages - 1; i >= 0; i--)
+		erofs_demand_child_release(child[i]);
 	if (error == 0)
 		*bufp = data;
 	else
@@ -1039,8 +1057,12 @@ out:
 	return (error);
 }
 
+static int erofs_read_suffix_pair_compat(struct erofs_sb_info *sbi,
+    erofs_off_t off, void **bufp);
+
 static int
-erofs_read_demand_pair(struct erofs_sb_info *sbi, erofs_off_t off, void **bufp)
+erofs_read_demand_pages(struct erofs_sb_info *sbi, erofs_off_t off, size_t len,
+    void **bufp)
 {
 	struct vnode *devvp;
 	int error;
@@ -1050,16 +1072,20 @@ erofs_read_demand_pair(struct erofs_sb_info *sbi, erofs_off_t off, void **bufp)
 	if (VN_IS_DOOMED(devvp))
 		error = ENXIO;
 	else
-		error = erofs_read_demand_pair_locked(sbi, off, bufp);
+		error = erofs_read_demand_pages_locked(sbi, off, len, bufp);
 	VOP_UNLOCK(devvp);
-	if (error == EJUSTRETURN)
-		return (erofs_read_physical(sbi, 0, off, 2 * PAGE_SIZE, bufp));
-	return (error);
+	if (error != EJUSTRETURN)
+		return (error);
+	/* Keep a declined three-page merge at two requests. */
+	if (len == 3 * PAGE_SIZE)
+		return (erofs_read_suffix_pair_compat(sbi, off, bufp));
+	return (erofs_read_physical(sbi, 0, off, len, bufp));
 }
 
-/* A full flat, aligned run: consume the first page before trying the pair. */
+/* Two-request fallback for a declined three-page merge. */
 static int
-erofs_read_suffix_pair(struct erofs_sb_info *sbi, erofs_off_t off, void **bufp)
+erofs_read_suffix_pair_compat(struct erofs_sb_info *sbi, erofs_off_t off,
+    void **bufp)
 {
 	struct erofs_device_info *dif = &sbi->dif0;
 	const size_t len = 3 * PAGE_SIZE;
@@ -1074,10 +1100,6 @@ erofs_read_suffix_pair(struct erofs_sb_info *sbi, erofs_off_t off, void **bufp)
 	error = erofs_device_span(sbi, dif, dif->blocks, off, len, &device_off);
 	if (error != 0)
 		return (error);
-	/* A buffer header is only a hint; the ordinary read rechecks it. */
-	if (incore(&dif->devvp->v_bufobj, btodb(device_off + 2 * PAGE_SIZE)) !=
-	    NULL)
-		return (erofs_read_physical(sbi, 0, off, len, bufp));
 	data = malloc(len, M_EROFS, M_WAITOK);
 	error = bread(dif->devvp, btodb(device_off), PAGE_SIZE, NOCRED, &bp);
 	if (error != 0)
@@ -1091,8 +1113,8 @@ erofs_read_suffix_pair(struct erofs_sb_info *sbi, erofs_off_t off, void **bufp)
 	brelse(bp);
 	if (error != 0)
 		goto fail;
-
-	error = erofs_read_demand_pair(sbi, off + PAGE_SIZE, &pair);
+	error = erofs_read_demand_pages(sbi, off + PAGE_SIZE, 2 * PAGE_SIZE,
+	    &pair);
 	if (error != 0)
 		goto fail;
 	memcpy(data + PAGE_SIZE, pair, 2 * PAGE_SIZE);
@@ -1147,7 +1169,7 @@ erofs_read_uio(struct vnode *vp, struct uio *uio, bool buffered)
 	erofs_off_t mapoff, physical;
 	size_t want, chunk;
 	int error;
-	bool demand_pair, onebuf;
+	bool onebuf;
 
 	sbi = MTOE(vp->v_mount);
 	vi = VTOE(vp);
@@ -1173,7 +1195,6 @@ erofs_read_uio(struct vnode *vp, struct uio *uio, bool buffered)
 	    sbi->dif0.source_kind == EROFS_SOURCE_BLOCK &&
 	    (vi->datalayout == EROFS_INODE_FLAT_PLAIN ||
 		vi->datalayout == EROFS_INODE_FLAT_INLINE);
-	demand_pair = buffered && 2 * PAGE_SIZE <= maxphys;
 	onebuf = buffered && uio->uio_rw == UIO_READ && uio->uio_iovcnt == 1 &&
 	    (curthread->td_pflags & TDP_UIOHELD) == 0 &&
 	    !erofs_nid_in_metabox(vi->nid) &&
@@ -1223,18 +1244,14 @@ erofs_read_uio(struct vnode *vp, struct uio *uio, bool buffered)
 			error = erofs_read_metadata_range(sbi, vi->nid,
 			    physical, want, &buf);
 		} else {
-			if (demand_pair &&
+			if (buffered && want <= maxphys &&
 			    (want == 2 * PAGE_SIZE || want == 3 * PAGE_SIZE) &&
 			    map.m_flags == EROFS_MAP_MAPPED &&
 			    map.m_deviceid == 0 &&
-			    ((physical | sbi->dif0.fsoff) & PAGE_MASK) == 0) {
-				if (want == 3 * PAGE_SIZE)
-					error = erofs_read_suffix_pair(sbi,
-					    physical, &blk);
-				else
-					error = erofs_read_demand_pair(sbi,
-					    physical, &blk);
-			} else
+			    ((physical | sbi->dif0.fsoff) & PAGE_MASK) == 0)
+				error = erofs_read_demand_pages(sbi, physical,
+				    want, &blk);
+			else
 				error = erofs_read_physical(sbi, map.m_deviceid,
 				    physical, want, &blk);
 		}
