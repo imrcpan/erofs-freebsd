@@ -489,6 +489,7 @@ struct erofs_inode {
 	erofs_off_t z_fragmentoff;
 	uint64_t z_tailextent_headlcn;
 	uint64_t z_extents;
+	erofs_off_t z_ra_end;
 	bool z_initialized;
 	/* Chunk-based fields */
 	uint16_t chunkformat;

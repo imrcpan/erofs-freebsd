@@ -15,6 +15,7 @@
 #include <sys/rwlock.h>
 #include <sys/sf_buf.h>
 #include <sys/smp.h>
+#include <sys/sysctl.h>
 #include <sys/uio.h>
 #include <sys/vmmeter.h>
 
@@ -25,6 +26,13 @@
 
 #include <fs/erofs/compress.h>
 #include <fs/erofs/trace.h>
+
+SYSCTL_DECL(_vfs_erofs);
+
+#define EROFS_Z_READAHEAD_DEFAULT 32
+static int erofs_z_readahead = EROFS_Z_READAHEAD_DEFAULT;
+SYSCTL_INT(_vfs_erofs, OID_AUTO, z_readahead, CTLFLAG_RWTUN, &erofs_z_readahead,
+    0, "Pages to read ahead on a sequential compressed read");
 
 enum z_erofs_cache_lookup {
 	Z_EROFS_CACHE_BYPASS,
@@ -1292,7 +1300,7 @@ z_erofs_getpages(struct vnode *vp, vm_page_t *ma, int count, int *rbehind,
 	vm_object_t obj;
 	erofs_off_t pos, reqend, target;
 	vm_pindex_t last;
-	int ahead, behind, error, i;
+	int ahead, ahead_hint, behind, error, i;
 
 	if (VN_IS_DOOMED(vp))
 		return (VM_PAGER_BAD);
@@ -1307,10 +1315,13 @@ z_erofs_getpages(struct vnode *vp, vm_page_t *ma, int count, int *rbehind,
 	EROFS_TRACE_READ_FOLIO(vi, pos, ptoa(count), false);
 
 	reqend = MIN(IDX_TO_OFF(last + 1), vi->size);
-	target = rahead != NULL ?
-	    MIN(IDX_TO_OFF(last + 1 + *rahead), vi->size) :
+	ahead_hint = rahead != NULL ? *rahead : 0;
+	if (ahead_hint == 0 && erofs_z_readahead > 0 && pos == vi->z_ra_end)
+		ahead_hint = MIN(erofs_z_readahead, 8192);
+	target = ahead_hint > 0 ?
+	    MIN(IDX_TO_OFF(last + 1 + ahead_hint), vi->size) :
 	    reqend;
-	z_erofs_window_init(&win, sbi, vi, rahead != NULL && *rahead != 0);
+	z_erofs_window_init(&win, sbi, vi, ahead_hint != 0);
 	behind = 0;
 	ahead = 0;
 	error = z_erofs_window_map(&win, pos, reqend, target);
@@ -1333,6 +1344,8 @@ z_erofs_getpages(struct vnode *vp, vm_page_t *ma, int count, int *rbehind,
 		*rbehind = MIN(*rbehind, behind);
 	if (rahead != NULL)
 		*rahead = MIN(*rahead, ahead);
+	/* Races only affect readahead. */
+	vi->z_ra_end = MIN(IDX_TO_OFF(last + 1 + ahead), vi->size);
 	VM_CNT_INC(v_vnodein);
 	VM_CNT_ADD(v_vnodepgsin, count + behind + ahead);
 	return (VM_PAGER_OK);
