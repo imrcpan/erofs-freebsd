@@ -714,16 +714,14 @@ z_erofs_decode_length(const struct erofs_map_blocks *map, erofs_off_t mapoff,
 	*decoded_len = *partial ? end : (size_t)map->m_llen;
 }
 
-int
-z_erofs_decode_extent(struct erofs_sb_info *sbi, struct erofs_inode *vi,
+static int
+z_erofs_decode_extent_into(struct erofs_sb_info *sbi, struct erofs_inode *vi,
     struct erofs_map_blocks *map, size_t decoded_len, bool partial,
-    const void *input, void **bufp)
+    const void *input, void *decoded)
 {
 	struct erofs_buf buf = EROFS_BUF_INITIALIZER;
-	void *decoded;
 	int error;
 
-	*bufp = NULL;
 	/*
 	 * z_erofs_do_read() handles fragment and unmapped extents itself and
 	 * gets decoded_len from z_erofs_decode_length().
@@ -752,10 +750,24 @@ z_erofs_decode_extent(struct erofs_sb_info *sbi, struct erofs_inode *vi,
 		input = buf.data;
 	}
 
-	decoded = malloc(decoded_len, M_EROFS, M_WAITOK | M_ZERO);
 	error = z_erofs_decompress(sbi, map, input, (size_t)map->m_plen,
 	    decoded, decoded_len, partial);
 	erofs_put_metabuf(&buf);
+	return (error);
+}
+
+int
+z_erofs_decode_extent(struct erofs_sb_info *sbi, struct erofs_inode *vi,
+    struct erofs_map_blocks *map, size_t decoded_len, bool partial,
+    const void *input, void **bufp)
+{
+	void *decoded;
+	int error;
+
+	*bufp = NULL;
+	decoded = malloc(decoded_len, M_EROFS, M_WAITOK | M_ZERO);
+	error = z_erofs_decode_extent_into(sbi, vi, map, decoded_len, partial,
+	    input, decoded);
 	if (error != 0) {
 		free(decoded, M_EROFS);
 		return (error);
@@ -1020,7 +1032,10 @@ struct z_erofs_window {
 	 * fragment.
 	 */
 	unsigned int cur;
+	/* The decoded extent, or NULL for a hole. */
 	void *data;
+	void *buf;
+	size_t buf_cap;
 	/* The compressed data of consecutive extents, read at once. */
 	struct erofs_buf run;
 	erofs_off_t run_pa;
@@ -1044,7 +1059,7 @@ static void
 z_erofs_window_fini(struct z_erofs_window *win)
 {
 	erofs_put_metabuf(&win->run);
-	free(win->data, M_EROFS);
+	free(win->buf, M_EROFS);
 	free(win->maps, M_EROFS);
 }
 
@@ -1141,22 +1156,41 @@ z_erofs_window_load(struct z_erofs_window *win, unsigned int idx)
 	struct erofs_map_blocks *map;
 	const void *input;
 	int error;
+	bool partial;
 
-	free(win->data, M_EROFS);
-	win->data = NULL;
 	win->cur = UINT_MAX;
+	win->data = NULL;
 	map = &win->maps[idx];
-	if ((map->m_flags & (EROFS_MAP_FRAGMENT | EROFS_MAP_MAPPED)) ==
+	if ((map->m_flags & (EROFS_MAP_FRAGMENT | EROFS_MAP_MAPPED)) !=
 	    EROFS_MAP_MAPPED) {
-		error = z_erofs_window_input(win, idx, &input);
-		if (error == 0)
-			error = z_erofs_decode_extent_dispatch(win->sbi,
-			    win->vi, map, map->m_llen,
-			    (map->m_flags & EROFS_MAP_PARTIAL_REF) != 0, input,
-			    &win->data);
-		if (error != 0)
-			return (error);
+		win->cur = idx;
+		return (0);
 	}
+	error = z_erofs_window_input(win, idx, &input);
+	if (error != 0)
+		return (error);
+	partial = (map->m_flags & EROFS_MAP_PARTIAL_REF) != 0;
+	if (win->sbi->sync_decompress == EROFS_SYNC_DECOMPRESS_FORCE_OFF) {
+		free(win->buf, M_EROFS);
+		win->buf = NULL;
+		win->buf_cap = 0;
+		error = z_erofs_decode_extent_dispatch(win->sbi, win->vi, map,
+		    map->m_llen, partial, input, &win->buf);
+		if (error == 0)
+			win->data = win->buf;
+	} else {
+		if (win->buf_cap < map->m_llen) {
+			free(win->buf, M_EROFS);
+			win->buf = malloc(map->m_llen, M_EROFS, M_WAITOK);
+			win->buf_cap = map->m_llen;
+		}
+		error = z_erofs_decode_extent_into(win->sbi, win->vi, map,
+		    map->m_llen, partial, input, win->buf);
+		if (error == 0)
+			win->data = win->buf;
+	}
+	if (error != 0)
+		return (error);
 	win->cur = idx;
 	return (0);
 }
