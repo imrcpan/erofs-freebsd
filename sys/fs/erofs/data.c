@@ -1191,7 +1191,7 @@ erofs_read_uio(struct vnode *vp, struct uio *uio, bool buffered)
 	}
 
 	buffered = buffered && vp->v_type == VREG &&
-	    uio->uio_segflg == UIO_USERSPACE && sbi->use_16k_file_buffers &&
+	    uio->uio_segflg == UIO_USERSPACE && sbi->use_file_buffers &&
 	    PAGE_SIZE == 4096 && sbi->block_size == PAGE_SIZE &&
 	    sbi->extra_devices == 0 && !sbi->flatdev &&
 	    sbi->dif0.source_kind == EROFS_SOURCE_BLOCK &&
@@ -1344,7 +1344,7 @@ erofs_tail_pages_eligible(struct vnode *vp)
 	sbi = MTOE(vp->v_mount);
 	vi = VTOE(vp);
 	return (vp->v_object != NULL && vp->v_type == VREG &&
-	    sbi->use_16k_file_buffers && sbi->block_size == PAGE_SIZE &&
+	    sbi->use_file_buffers && sbi->block_size == PAGE_SIZE &&
 	    sbi->extra_devices == 0 && !sbi->flatdev &&
 	    sbi->dif0.source_kind == EROFS_SOURCE_BLOCK &&
 	    (vi->datalayout == EROFS_INODE_FLAT_PLAIN ||
