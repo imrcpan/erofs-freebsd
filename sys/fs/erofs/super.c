@@ -503,12 +503,8 @@ erofs_set_acl_state(struct erofs_sb_info *sbi, bool enabled)
 		mp->mnt_flag |= MNT_ACLS;
 	else
 		mp->mnt_flag &= ~MNT_ACLS;
-	/*
-	 * The fast path only looks at mode bits, so it must stay off when an
-	 * ACL or a union layer can grant traversal.  This races with lookups
-	 * in flight, as it does for FFS.
-	 */
-	if ((mp->mnt_flag & (MNT_ACLS | MNT_NFS4ACLS | MNT_UNION)) == 0)
+	/* As in FFS, changing MNTK_FPLOOKUP races with in-flight lookups. */
+	if ((mp->mnt_flag & (MNT_NFS4ACLS | MNT_UNION)) == 0)
 		mp->mnt_kern_flag |= MNTK_FPLOOKUP;
 	else
 		mp->mnt_kern_flag &= ~MNTK_FPLOOKUP;

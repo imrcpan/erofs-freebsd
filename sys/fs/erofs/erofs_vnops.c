@@ -892,6 +892,9 @@ erofs_fplookup_vexec(struct vop_fplookup_vexec_args *ap)
 	vi = vn_load_v_data_smr(ap->a_vp);
 	if (__predict_false(vi == NULL))
 		return (EAGAIN);
+	/* An xattr may hold a POSIX ACL that requires a locked lookup. */
+	if (__predict_false(vi->xattr_isize != 0))
+		return (EAGAIN);
 
 	all_x = S_IXUSR | S_IXGRP | S_IXOTH;
 	mode = atomic_load_short(&vi->mode);
