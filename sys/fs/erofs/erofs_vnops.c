@@ -39,6 +39,7 @@
 #include <fs/erofs/xattr.h>
 
 static vop_inactive_t erofs_inactive;
+static vop_need_inactive_t erofs_need_inactive;
 static vop_reclaim_t erofs_reclaim;
 static vop_fplookup_vexec_t erofs_fplookup_vexec;
 
@@ -300,6 +301,12 @@ erofs_strategy(struct vop_strategy_args *strategy_args)
 /* No dirty writeback on last ref release, so inactive is a no-op. */
 static int
 erofs_inactive(struct vop_inactive_args *ap __unused)
+{
+	return (0);
+}
+
+static int
+erofs_need_inactive(struct vop_need_inactive_args *ap __unused)
 {
 	return (0);
 }
@@ -908,6 +915,7 @@ erofs_fplookup_vexec(struct vop_fplookup_vexec_args *ap)
 struct vop_vector erofs_vnodeops = {
 	.vop_default = &default_vnodeops,
 	.vop_inactive = erofs_inactive,
+	.vop_need_inactive = erofs_need_inactive,
 	.vop_reclaim = erofs_reclaim,
 
 	.vop_lookup = vfs_cache_lookup,
