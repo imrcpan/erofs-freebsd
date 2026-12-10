@@ -47,6 +47,7 @@ static vop_readdir_t erofs_readdir;
 static vop_readlink_t erofs_readlink;
 
 static vop_open_t erofs_open;
+static vop_read_pgcache_t erofs_read_pgcache;
 static vop_read_t erofs_read;
 static vop_getpages_t erofs_getpages;
 static vop_bmap_t erofs_bmap;
@@ -324,9 +325,42 @@ erofs_open(struct vop_open_args *ap)
 		return (EOPNOTSUPP);
 	if (vp->v_type == VREG) {
 		error = vnode_create_vobject(vp, vi->size, ap->a_td);
+		if (error == 0 && (vn_irflag_read(vp) & VIRF_PGREAD) == 0 &&
+		    MTOE(vp->v_mount)->block_size >= PAGE_SIZE &&
+		    !erofs_inode_is_data_compressed(vi->datalayout))
+			vn_irflag_set_cond(vp, VIRF_PGREAD);
 		return (error);
 	}
 	return (0);
+}
+
+static int
+erofs_read_pgcache(struct vop_read_pgcache_args *ap)
+{
+	struct uio *uio;
+	struct vnode *vp;
+	ssize_t resid, chunk;
+	int error;
+
+	uio = ap->a_uio;
+	vp = ap->a_vp;
+	if (uio->uio_offset < 0 || (ap->a_ioflag & IO_DIRECT) != 0)
+		return (EJUSTRETURN);
+	resid = uio->uio_resid;
+	error = EJUSTRETURN;
+	/* vn_read_from_obj() handles at most io_hold_cnt pages. */
+	while (resid > 0) {
+		chunk = MIN(resid, (ssize_t)ptoa(io_hold_cnt));
+		uio->uio_resid = chunk;
+		error = vn_read_from_obj(vp, uio);
+		resid -= chunk - uio->uio_resid;
+		if (error != 0)
+			break;
+	}
+	uio->uio_resid = resid;
+	if (error != 0 && error != EJUSTRETURN)
+		return (error);
+	return (resid == 0 ? 0 : EJUSTRETURN);
 }
 
 static int
@@ -924,6 +958,7 @@ struct vop_vector erofs_vnodeops = {
 	.vop_readlink = erofs_readlink,
 
 	.vop_open = erofs_open,
+	.vop_read_pgcache = erofs_read_pgcache,
 	.vop_read = erofs_read,
 	.vop_bmap = erofs_bmap,
 	.vop_strategy = erofs_strategy,
