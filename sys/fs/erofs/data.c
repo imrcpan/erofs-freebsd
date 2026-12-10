@@ -19,8 +19,10 @@
 #include <sys/vnode.h>
 
 #include <vm/vm.h>
+#include <vm/pmap.h>
 #include <vm/vm_object.h>
 #include <vm/vm_page.h>
+#include <vm/vm_pager.h>
 
 #include <machine/vmparam.h>
 
@@ -1333,6 +1335,170 @@ erofs_read_vmio_extent(struct vnode *file_vnode, struct uio *uio,
 }
 
 /* Read regular file data. */
+static bool
+erofs_tail_pages_eligible(struct vnode *vp)
+{
+	struct erofs_sb_info *sbi;
+	struct erofs_inode *vi;
+
+	sbi = MTOE(vp->v_mount);
+	vi = VTOE(vp);
+	return (vp->v_object != NULL && vp->v_type == VREG &&
+	    sbi->use_16k_file_buffers && sbi->block_size == PAGE_SIZE &&
+	    sbi->extra_devices == 0 && !sbi->flatdev &&
+	    sbi->dif0.source_kind == EROFS_SOURCE_BLOCK &&
+	    (vi->datalayout == EROFS_INODE_FLAT_PLAIN ||
+		vi->datalayout == EROFS_INODE_FLAT_INLINE));
+}
+
+/* EJUSTRETURN leaves the uio unchanged. */
+static int
+erofs_read_tail_resident(struct vnode *vp, struct uio *uio)
+{
+	struct erofs_inode *vi;
+	vm_page_t m;
+	void *va;
+	size_t off, len;
+	int error;
+
+	vi = VTOE(vp);
+	if (uio->uio_segflg != UIO_USERSPACE || uio->uio_rw != UIO_READ ||
+	    uio->uio_iovcnt != 1)
+		return (EJUSTRETURN);
+	while (uio->uio_resid > 0 && (uint64_t)uio->uio_offset < vi->size) {
+		if (vm_page_grab_valid_unlocked(&m, vp->v_object,
+			OFF_TO_IDX(uio->uio_offset),
+			VM_ALLOC_NORMAL | VM_ALLOC_NOCREAT | VM_ALLOC_SBUSY |
+			    VM_ALLOC_IGN_SBUSY) != VM_PAGER_OK)
+			return (EJUSTRETURN);
+		off = uio->uio_offset & PAGE_MASK;
+		len = MIN(PAGE_SIZE - off, (size_t)uio->uio_resid);
+		len = MIN(len, (size_t)(vi->size - (uint64_t)uio->uio_offset));
+		pmap_map_io_transient(&m, &va, 1, true);
+		error = uiomove_nofault((char *)va + off, len, uio);
+		pmap_unmap_io_transient(&m, &va, 1, true);
+		if (error == 0)
+			vm_page_reference(m);
+		vm_page_sunbusy(m);
+		if (error == EFAULT)
+			return (EJUSTRETURN);
+		if (error != 0)
+			return (error);
+	}
+	return (0);
+}
+
+/* Read uncompressed extents without buffer cache aliases. */
+static int
+erofs_read_range_bulk(struct erofs_sb_info *sbi, struct erofs_inode *vi,
+    erofs_off_t loff, size_t len, char *out)
+{
+	struct erofs_buf buf = EROFS_BUF_INITIALIZER;
+	struct erofs_map_blocks map;
+	erofs_off_t mapoff, physical;
+	size_t done, want;
+	int error;
+
+	done = 0;
+	while (done < len) {
+		map = (struct erofs_map_blocks) { .m_la = loff + done };
+		error = erofs_map_blocks(sbi, vi, &map);
+		if (error != 0)
+			return (error);
+		if (map.m_llen == 0 || map.m_la > loff + done ||
+		    loff + done - map.m_la >= map.m_llen)
+			return (erofs_corrupt(sbi, vi->nid,
+			    "mapping of offset %ju is empty or does not cover "
+			    "it",
+			    (uintmax_t)(loff + done)));
+		mapoff = loff + done - map.m_la;
+		want = MIN((size_t)MIN(map.m_llen - mapoff, (uint64_t)MAXPHYS),
+		    len - done);
+		if ((map.m_flags & EROFS_MAP_MAPPED) == 0) {
+			bzero(out + done, want);
+			done += want;
+			continue;
+		}
+		if (mapoff > UINT64_MAX - map.m_pa)
+			return (EOVERFLOW);
+		physical = map.m_pa + mapoff;
+		if ((map.m_flags & EROFS_MAP_META) != 0)
+			error = erofs_read_metadata_range(sbi, vi->nid,
+			    physical, want, &buf);
+		else
+			error = erofs_read_physical_bulk(sbi, map.m_deviceid,
+			    physical, want, true, &buf);
+		if (error != 0)
+			return (error);
+		memcpy(out + done, buf.data, want);
+		erofs_put_metabuf(&buf);
+		done += want;
+	}
+	return (0);
+}
+
+static int
+erofs_read_tail_fill(struct vnode *vp, struct uio *uio)
+{
+	struct erofs_sb_info *sbi;
+	struct erofs_inode *vi;
+	vm_object_t obj;
+	vm_page_t m;
+	void *va;
+	char *kbuf;
+	erofs_off_t start;
+	size_t len, off, n, pn;
+	vm_pindex_t idx, first, last;
+	int error;
+
+	if (uio->uio_segflg != UIO_USERSPACE || uio->uio_rw != UIO_READ ||
+	    uio->uio_iovcnt != 1)
+		return (EJUSTRETURN);
+	sbi = MTOE(vp->v_mount);
+	vi = VTOE(vp);
+	obj = vp->v_object;
+	start = rounddown2((erofs_off_t)uio->uio_offset,
+	    (erofs_off_t)PAGE_SIZE);
+	len = vi->size - start;
+	if (len == 0 || len > maxphys)
+		return (EJUSTRETURN);
+	kbuf = malloc(len, M_EROFS, M_WAITOK);
+	error = erofs_read_range_bulk(sbi, vi, start, len, kbuf);
+	if (error != 0) {
+		free(kbuf, M_EROFS);
+		return (error);
+	}
+	off = uio->uio_offset - start;
+	n = MIN(len - off, (size_t)uio->uio_resid);
+	error = uiomove(kbuf + off, n, uio);
+	if (error == 0) {
+		first = OFF_TO_IDX(start);
+		last = OFF_TO_IDX(vi->size - 1);
+		VM_OBJECT_WLOCK(obj);
+		for (idx = first; idx <= last; idx++) {
+			m = vm_page_grab(obj, idx, VM_ALLOC_NORMAL);
+			if (vm_page_all_valid(m)) {
+				vm_page_xunbusy(m);
+				continue;
+			}
+			pn = MIN((size_t)PAGE_SIZE,
+			    len - (size_t)(idx - first) * PAGE_SIZE);
+			pmap_map_io_transient(&m, &va, 1, true);
+			memcpy(va, kbuf + (size_t)(idx - first) * PAGE_SIZE,
+			    pn);
+			if (pn < PAGE_SIZE)
+				bzero((char *)va + pn, PAGE_SIZE - pn);
+			pmap_unmap_io_transient(&m, &va, 1, true);
+			vm_page_valid(m);
+			vm_page_deactivate(m);
+			vm_page_xunbusy(m);
+		}
+		VM_OBJECT_WUNLOCK(obj);
+	}
+	free(kbuf, M_EROFS);
+	return (error);
+}
+
 int
 erofs_read_file(struct vnode *file_vnode, struct uio *uio, int ioflag)
 {
@@ -1352,8 +1518,19 @@ erofs_read_file(struct vnode *file_vnode, struct uio *uio, int ioflag)
 	while (uio->uio_resid > 0 && (erofs_off_t)uio->uio_offset < file_size) {
 		file_lbn = uio->uio_offset / bufsize;
 		error = erofs_vmio_map(file_vnode, file_lbn, &extent);
-		if (error == EOPNOTSUPP)
+		if (error == EOPNOTSUPP) {
+			if ((uint64_t)file_lbn < file_size / bufsize ||
+			    !erofs_tail_pages_eligible(file_vnode))
+				return (erofs_read_uio(file_vnode, uio, true));
+			error = erofs_read_tail_resident(file_vnode, uio);
+			if (error == EJUSTRETURN)
+				error = erofs_read_tail_fill(file_vnode, uio);
+			if (error == 0)
+				return (0);
+			if (error != EJUSTRETURN)
+				return (error);
 			return (erofs_read_uio(file_vnode, uio, true));
+		}
 		if (error != 0)
 			return (error);
 
