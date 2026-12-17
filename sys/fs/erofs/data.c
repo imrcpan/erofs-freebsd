@@ -1293,8 +1293,8 @@ erofs_get_vmio_buf(struct vnode *file_vnode, const struct uio *uio,
 	span_bytes = MIN(span_bytes, (uint64_t)uio->uio_resid);
 	span_bytes += (uio->uio_offset & (bufsize - 1));
 	demand_bytes = MIN(span_bytes, (uint64_t)file_mount->mnt_iosize_max);
-	seqcount = howmany((unsigned)ioflag >> IO_SEQSHIFT,
-	    bufsize / PAGE_SIZE);
+	seqcount = howmany((uint64_t)((unsigned)ioflag >> IO_SEQSHIFT) * 16384,
+	    bufsize);
 	return (cluster_read(file_vnode, extent_end, file_lbn, bufsize, NOCRED,
 	    demand_bytes, seqcount, GB_UNMAPPED, file_bufp));
 }
