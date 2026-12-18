@@ -190,34 +190,25 @@ erofs_xattr_read_backing(struct erofs_sb_info *sbi,
 	return (0);
 }
 
-static int
-erofs_xattr_filter_negative(struct erofs_sb_info *sbi, struct erofs_inode *vi,
-    int attrnamespace, const char *name, size_t name_len, bool *negativep)
+static bool
+erofs_xattr_filter_negative(struct erofs_sb_info *sbi, int attrnamespace,
+    const char *name, size_t name_len,
+    const struct erofs_xattr_ibody_header *ih)
 {
-	struct erofs_buf body = EROFS_BUF_INITIALIZER;
-	struct erofs_xattr_ibody_header *ih;
 	const char *filter_name;
-	size_t filter_name_len, header_size;
+	size_t filter_name_len;
 	uint32_t hashbit, name_filter;
 	uint8_t index;
-	int error;
 
-	*negativep = false;
 	if (!erofs_sb_has_xattr_filter_v1(sbi) ||
 	    !erofs_xattr_filter_name(attrnamespace, name, name_len, &index,
 		&filter_name, &filter_name_len))
-		return (0);
-	error = erofs_xattr_load_body(sbi, vi, &body, &ih, &header_size);
-	if (error != 0)
-		return (error);
+		return (false);
 	name_filter = le32toh(ih->h_name_filter);
 	hashbit = erofs_xxh32(filter_name, filter_name_len,
 	    EROFS_XATTR_FILTER_SEED + index);
 	hashbit &= EROFS_XATTR_FILTER_BITS - 1;
-	*negativep = (name_filter & (1U << hashbit)) != 0;
-	error = 0;
-	erofs_put_metabuf(&body);
-	return (error);
+	return ((name_filter & (1U << hashbit)) != 0);
 }
 
 /*
@@ -650,33 +641,30 @@ erofs_getxattr(struct vnode *vp, int attrnamespace, const char *name,
 	struct erofs_inode *vi;
 	struct erofs_xattr_ibody_header *ih;
 	struct erofs_xattr_iter it;
-	size_t header_size, name_len;
-	bool filter_negative;
+	size_t header_size, nlen;
 	int ret;
 
 	sbi = MTOE(vp->v_mount);
 	vi = VTOE(vp);
 	if (name == NULL || name[0] == '\0')
 		return (EINVAL);
-	name_len = strlen(name);
-	if (name_len > EROFS_NAME_LEN)
+	nlen = strlen(name);
+	if (nlen > EROFS_NAME_LEN)
 		return (EINVAL);
 	if (vi->xattr_isize == 0)
-		return (ENOATTR);
-	ret = erofs_xattr_filter_negative(sbi, vi, attrnamespace, name,
-	    name_len, &filter_negative);
-	if (ret != 0)
-		return (ret);
-	if (filter_negative)
 		return (ENOATTR);
 	ret = erofs_xattr_load_body(sbi, vi, &body, &ih, &header_size);
 	if (ret != 0)
 		return (ret);
+	if (erofs_xattr_filter_negative(sbi, attrnamespace, name, nlen, ih)) {
+		erofs_put_metabuf(&body);
+		return (ENOATTR);
+	}
 	it.sbi = sbi;
 	it.vi = vi;
 	it.attrnamespace = attrnamespace;
 	it.name = name;
-	it.name_len = name_len;
+	it.name_len = nlen;
 	it.uio = uio;
 	it.sizep = sizep;
 	ret = erofs_xattr_iter_inline(&it, body.data, header_size, true);
