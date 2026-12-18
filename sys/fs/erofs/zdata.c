@@ -681,8 +681,7 @@ z_erofs_extent_cache_eligible(const struct erofs_sb_info *sbi,
 		(EROFS_MAP_META | EROFS_MAP_PARTIAL_MAPPED |
 		    EROFS_MAP_PARTIAL_REF | EROFS_MAP_FRAGMENT)) == 0 &&
 	    map->m_algorithmformat < Z_EROFS_COMPRESSION_MAX &&
-	    sbi->z_extent_cache_initialized && vi != sbi->packed_inode &&
-	    vi != sbi->metabox_en);
+	    sbi->z_extent_cache_initialized && vi != sbi->metabox_en);
 }
 
 static void
