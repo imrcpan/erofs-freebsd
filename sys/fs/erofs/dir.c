@@ -89,23 +89,23 @@ static int
 erofs_dirent_namelen(const char *blk, uint32_t nameoff, uint32_t endoff,
     bool trailing, size_t *namelenp)
 {
-	size_t namelen, span;
+	size_t i, span;
+	unsigned char c;
 
 	span = endoff - nameoff;
-	if (trailing) {
-		namelen = strnlen(blk + nameoff, span);
-	} else {
-		namelen = span;
-		if (memchr(blk + nameoff, '\0', span) != NULL)
+	for (i = 0; i < span; i++) {
+		c = (unsigned char)blk[nameoff + i];
+		if (c == '\0') {
+			if (!trailing)
+				return (EINTEGRITY);
+			break;
+		}
+		if (c == '/')
 			return (EINTEGRITY);
 	}
-	if (namelen == 0 || namelen > EROFS_NAME_LEN)
+	if (i == 0 || i > EROFS_NAME_LEN)
 		return (EINTEGRITY);
-	for (size_t i = 0; i < namelen; i++) {
-		if (blk[nameoff + i] == '/')
-			return (EINTEGRITY);
-	}
-	*namelenp = namelen;
+	*namelenp = i;
 	return (0);
 }
 
