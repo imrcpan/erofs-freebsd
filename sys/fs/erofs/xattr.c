@@ -1052,7 +1052,7 @@ erofs_get_acl(struct vnode *vp, acl_type_t type, struct acl *aclp)
 {
 	struct erofs_sb_info *sbi;
 	struct erofs_inode *vi;
-	const char *xattr_name;
+	const char *acl_xattr_name;
 	struct uio auio;
 	struct iovec aiov;
 	uint8_t buf[sizeof(struct posix_acl_xattr_header) +
@@ -1069,12 +1069,12 @@ erofs_get_acl(struct vnode *vp, acl_type_t type, struct acl *aclp)
 
 	switch (type) {
 	case ACL_TYPE_ACCESS:
-		xattr_name = "posix_acl_access";
+		acl_xattr_name = "posix_acl_access";
 		break;
 	case ACL_TYPE_DEFAULT:
 		if (vp->v_type != VDIR)
 			return (EINVAL);
-		xattr_name = "posix_acl_default";
+		acl_xattr_name = "posix_acl_default";
 		break;
 	default:
 		return (EINVAL);
@@ -1087,8 +1087,17 @@ erofs_get_acl(struct vnode *vp, acl_type_t type, struct acl *aclp)
 		return (0);
 	}
 
-	error = erofs_getxattr(vp, EXTATTR_NAMESPACE_SYSTEM, xattr_name, NULL,
-	    &size);
+	aiov.iov_base = buf;
+	aiov.iov_len = sizeof(buf);
+	auio.uio_iov = &aiov;
+	auio.uio_iovcnt = 1;
+	auio.uio_offset = 0;
+	auio.uio_resid = sizeof(buf);
+	auio.uio_segflg = UIO_SYSSPACE;
+	auio.uio_rw = UIO_READ;
+	auio.uio_td = curthread;
+	error = erofs_getxattr(vp, EXTATTR_NAMESPACE_SYSTEM, acl_xattr_name,
+	    &auio, &size);
 	if (error == ENOATTR) {
 		erofs_acl_from_mode(vi->mode, type, aclp);
 		return (0);
@@ -1098,21 +1107,7 @@ erofs_get_acl(struct vnode *vp, acl_type_t type, struct acl *aclp)
 	if (size > sizeof(buf))
 		return (erofs_corrupt(sbi, vi->nid,
 		    "ACL xattr of %zu bytes is too large", size));
-
-	aiov.iov_base = buf;
-	aiov.iov_len = size;
-	auio.uio_iov = &aiov;
-	auio.uio_iovcnt = 1;
-	auio.uio_offset = 0;
-	auio.uio_resid = size;
-	auio.uio_segflg = UIO_SYSSPACE;
-	auio.uio_rw = UIO_READ;
-	auio.uio_td = curthread;
-	error = erofs_getxattr(vp, EXTATTR_NAMESPACE_SYSTEM, xattr_name, &auio,
-	    NULL);
-	if (error != 0)
-		return (error);
-	if (auio.uio_resid != 0)
+	if (size != sizeof(buf) - auio.uio_resid)
 		return (
 		    erofs_corrupt(sbi, vi->nid, "short read of the ACL xattr"));
 
