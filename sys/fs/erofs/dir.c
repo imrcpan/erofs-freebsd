@@ -194,7 +194,6 @@ erofs_fill_dentries(struct erofs_sb_info *sbi, erofs_nid_t dirnid,
     const char *blk, uint32_t maxsize, uint32_t start_idx, uint32_t ndirents,
     erofs_off_t block_off, uint64_t *logical_offp)
 {
-	char name[EROFS_NAME_LEN + 1];
 	uint32_t idx;
 	uint64_t curpos, nextoff;
 	erofs_nid_t nid;
@@ -207,8 +206,9 @@ erofs_fill_dentries(struct erofs_sb_info *sbi, erofs_nid_t dirnid,
 		nextoff = (idx + 1 < ndirents) ?
 		    (curpos + sizeof(struct erofs_dirent)) :
 		    (block_off + maxsize);
-		error = erofs_dirent_name(blk, maxsize, idx, ndirents, name,
-		    sizeof(name), &nid, &ftype, &namelen);
+		bzero(d, sizeof(*d));
+		error = erofs_dirent_name(blk, maxsize, idx, ndirents,
+		    d->d_name, sizeof(d->d_name), &nid, &ftype, &namelen);
 		if (error != 0)
 			return (erofs_corrupt(sbi, dirnid,
 			    "invalid name of dirent %u in the block at offset "
@@ -218,13 +218,11 @@ erofs_fill_dentries(struct erofs_sb_info *sbi, erofs_nid_t dirnid,
 		 * The nid is only reported as d_fileno; lookup checks it
 		 * (erofs_read_inode()) before it is used for anything else.
 		 */
-		bzero(d, sizeof(*d));
 		d->d_fileno = erofs_nid_to_ino64(sbi, nid);
 		d->d_type = erofs_ftype_to_dtype(ftype);
 		d->d_namlen = namelen;
 		d->d_reclen = GENERIC_DIRSIZ(d);
 		d->d_off = nextoff;
-		strlcpy(d->d_name, name, sizeof(d->d_name));
 		error = erofs_uiodir(uiodir, d->d_reclen, uio, d->d_off);
 		if (error != 0)
 			return (error);
