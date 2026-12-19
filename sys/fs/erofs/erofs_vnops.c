@@ -339,6 +339,7 @@ erofs_read_pgcache(struct vop_read_pgcache_args *ap)
 {
 	struct uio *uio;
 	struct vnode *vp;
+	vm_object_t obj;
 	ssize_t resid, chunk;
 	int error;
 
@@ -347,6 +348,16 @@ erofs_read_pgcache(struct vop_read_pgcache_args *ap)
 	if (uio->uio_offset < 0 || (ap->a_ioflag & IO_DIRECT) != 0)
 		return (EJUSTRETURN);
 	resid = uio->uio_resid;
+	obj = atomic_load_ptr(&vp->v_object);
+	if (obj == NULL)
+		return (EJUSTRETURN);
+	/* Let cluster_read() see read-ahead marks on a cold stream. */
+	if (resid < EROFS_FILE_BUFSIZE) {
+		if (blockcount_read(&obj->paging_in_progress) >=
+		    howmany(EROFS_FILE_BUFSIZE, PAGE_SIZE))
+			return (EJUSTRETURN);
+	} else if (atomic_load_int(&obj->resident_page_count) < obj->size)
+		return (EJUSTRETURN);
 	error = EJUSTRETURN;
 	/* vn_read_from_obj() handles at most io_hold_cnt pages. */
 	while (resid > 0) {
