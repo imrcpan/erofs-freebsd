@@ -1016,11 +1016,24 @@ z_erofs_read_uio(struct erofs_sb_info *sbi, struct erofs_inode *vi,
 }
 
 #define Z_EROFS_WINDOW_MAX_EXTENTS 1024
+#define Z_EROFS_BATCH_BYTES	   (1024 * 1024)
+#define Z_EROFS_BATCH_LIMIT	   4
+#define Z_EROFS_BATCH_LANES	   4
 
-/*
- * An extent can only be decoded as a whole, so the extents that the pages of
- * one request live in are decoded in order, each of them once.
- */
+static unsigned int z_erofs_batch_active;
+static int z_erofs_batch_lanes = Z_EROFS_BATCH_LANES;
+SYSCTL_INT(_vfs_erofs, OID_AUTO, z_decode_lanes, CTLFLAG_RWTUN,
+    &z_erofs_batch_lanes, 0,
+    "Maximum parallel decoders including the reader (0 disables batching)");
+
+struct z_erofs_batch {
+	struct task tasks[Z_EROFS_BATCH_LANES - 1];
+	struct z_erofs_window *win;
+	char *output;
+	size_t capacity;
+	unsigned int first, end, next, failed;
+};
+
 struct z_erofs_window {
 	struct erofs_sb_info *sbi;
 	struct erofs_inode *vi;
@@ -1042,6 +1055,8 @@ struct z_erofs_window {
 	size_t run_len;
 	unsigned short run_dev;
 	bool sequential;
+	bool no_batch;
+	struct z_erofs_batch *batch;
 };
 
 static void
@@ -1058,6 +1073,11 @@ z_erofs_window_init(struct z_erofs_window *win, struct erofs_sb_info *sbi,
 static void
 z_erofs_window_fini(struct z_erofs_window *win)
 {
+	if (win->batch != NULL) {
+		free(win->batch->output, M_EROFS);
+		free(win->batch, M_EROFS);
+		atomic_subtract_int(&z_erofs_batch_active, 1);
+	}
 	erofs_put_metabuf(&win->run);
 	free(win->buf, M_EROFS);
 	free(win->maps, M_EROFS);
@@ -1150,6 +1170,163 @@ z_erofs_window_input(struct z_erofs_window *win, unsigned int idx,
 	return (0);
 }
 
+/* No I/O or VM page access in a worker. The reader owns both arrays. */
+static void
+z_erofs_batch_decode(struct z_erofs_batch *batch)
+{
+	struct z_erofs_window *win = batch->win;
+	struct erofs_map_blocks *map;
+	const char *input;
+	char *output;
+	unsigned int i;
+
+	while ((i = atomic_fetchadd_int(&batch->next, 1)) < batch->end) {
+		map = &win->maps[i];
+		input = (const char *)win->run.data + (map->m_pa - win->run_pa);
+		output = batch->output +
+		    (map->m_la - win->maps[batch->first].m_la);
+		if (z_erofs_decode_extent_into(win->sbi, win->vi, map,
+			map->m_llen, false, input, output) != 0) {
+			atomic_store_rel_int(&batch->failed, 1);
+			break;
+		}
+	}
+}
+
+static void
+z_erofs_batch_worker(void *arg, int pending __unused)
+{
+	struct z_erofs_batch *batch = arg;
+
+	atomic_add_64(&batch->win->sbi->decompress_worker_runs, 1);
+	z_erofs_batch_decode(batch);
+}
+
+static struct z_erofs_batch *
+z_erofs_batch_alloc(struct z_erofs_window *win, size_t bytes)
+{
+	struct z_erofs_batch *batch = NULL;
+
+	if (atomic_fetchadd_int(&z_erofs_batch_active, 1) >=
+	    Z_EROFS_BATCH_LIMIT)
+		goto fail;
+
+	batch = malloc(sizeof(*batch), M_EROFS, M_NOWAIT | M_ZERO);
+	if (batch == NULL)
+		goto fail;
+
+	batch->capacity = round_page(bytes);
+	batch->output = malloc(batch->capacity, M_EROFS, M_NOWAIT);
+	if (batch->output == NULL)
+		goto fail;
+
+	batch->win = win;
+	return (batch);
+
+fail:
+	free(batch, M_EROFS);
+	atomic_subtract_int(&z_erofs_batch_active, 1);
+	return (NULL);
+}
+
+static bool
+z_erofs_window_batch(struct z_erofs_window *win, unsigned int idx)
+{
+	struct erofs_sb_info *sbi = win->sbi;
+	struct z_erofs_batch *batch;
+	const struct erofs_map_blocks *first, *map;
+	struct taskqueue *tq;
+	size_t bytes, capacity, off;
+	unsigned int i, lanes, submitted;
+	int limit;
+	uint8_t priority;
+
+	first = &win->maps[idx];
+	limit = z_erofs_batch_lanes;
+	if (!win->sequential || win->no_batch || limit <= 0 || mp_ncpus < 2 ||
+	    vm_page_count_min() ||
+	    sbi->sync_decompress != EROFS_SYNC_DECOMPRESS_AUTO ||
+	    first->m_algorithmformat >= Z_EROFS_COMPRESSION_MAX ||
+	    win->vi == sbi->metabox_en || win->vi == sbi->packed_inode ||
+	    first->m_pa < win->run_pa ||
+	    first->m_pa - win->run_pa >= win->run_len)
+		return (false);
+	capacity = win->batch == NULL ? Z_EROFS_BATCH_BYTES :
+					win->batch->capacity;
+	off = first->m_pa - win->run_pa;
+	bytes = 0;
+	for (i = idx; i < win->nmaps; i++) {
+		map = &win->maps[i];
+		if (map->m_flags != EROFS_MAP_MAPPED ||
+		    map->m_deviceid != win->run_dev ||
+		    map->m_algorithmformat != first->m_algorithmformat ||
+		    map->m_pa < win->run_pa || map->m_pa - win->run_pa != off ||
+		    map->m_plen == 0 || map->m_plen > win->run_len - off ||
+		    map->m_la < first->m_la ||
+		    map->m_la - first->m_la != bytes ||
+		    map->m_llen > capacity - bytes)
+			break;
+		off += map->m_plen;
+		bytes += map->m_llen;
+	}
+	/* LZMA is slow enough, so we can parallel decompress for only 2
+	 * extents. */
+	if (idx == 0 && first->m_la == 0 && bytes == win->vi->size &&
+	    first->m_algorithmformat == Z_EROFS_COMPRESSION_LZMA) {
+		if (i < 2 || bytes < 16 * 1024)
+			return (false);
+		limit = MIN(limit, (int)i);
+	} else if (i - idx < 4 || bytes < 48 * 1024 ||
+	    (first->m_algorithmformat == Z_EROFS_COMPRESSION_LZ4 &&
+		bytes < 256 * 1024))
+		return (false);
+	if (win->batch == NULL)
+		win->batch = z_erofs_batch_alloc(win, bytes);
+	batch = win->batch;
+	if (batch == NULL) {
+		win->no_batch = true;
+		return (false);
+	}
+	lanes = MIN(MIN(limit, mp_ncpus), Z_EROFS_BATCH_LANES);
+	tq = NULL;
+	if (lanes > 1) {
+		tq = z_erofs_decode_taskqueue_acquire(sbi);
+		if (tq == NULL || taskqueue_member(tq, curthread)) {
+			if (tq != NULL)
+				z_erofs_decode_taskqueue_release(sbi);
+			win->no_batch = true;
+			atomic_add_64(&sbi->decompress_queue_fallbacks, 1);
+			return (false);
+		}
+		lanes = MIN(lanes, sbi->decompress_worker_count + 1);
+	}
+	batch->first = batch->next = idx;
+	batch->end = i;
+	batch->failed = 0;
+	priority = z_erofs_decode_queue_priority(sbi);
+	for (submitted = 0; submitted + 1 < lanes; submitted++) {
+		TASK_INIT(&batch->tasks[submitted], priority,
+		    z_erofs_batch_worker, batch);
+		if (taskqueue_enqueue(tq, &batch->tasks[submitted]) != 0) {
+			atomic_add_64(&sbi->decompress_queue_fallbacks, 1);
+			break;
+		}
+		atomic_add_64(&sbi->decompress_submissions, 1);
+	}
+	z_erofs_batch_decode(batch);
+	for (i = 0; i < submitted; i++)
+		taskqueue_drain(tq, &batch->tasks[i]);
+	if (tq != NULL)
+		z_erofs_decode_taskqueue_release(sbi);
+	if (atomic_load_acq_int(&batch->failed) != 0) {
+		/* Retry in order; an error may belong only to read-ahead. */
+		batch->end = idx;
+		win->no_batch = true;
+		return (false);
+	}
+	return (true);
+}
+
 static int
 z_erofs_window_load(struct z_erofs_window *win, unsigned int idx)
 {
@@ -1166,9 +1343,21 @@ z_erofs_window_load(struct z_erofs_window *win, unsigned int idx)
 		win->cur = idx;
 		return (0);
 	}
+	if (win->batch != NULL && idx >= win->batch->first &&
+	    idx < win->batch->end) {
+		win->data = win->batch->output +
+		    (map->m_la - win->maps[win->batch->first].m_la);
+		win->cur = idx;
+		return (0);
+	}
 	error = z_erofs_window_input(win, idx, &input);
 	if (error != 0)
 		return (error);
+	if (input != NULL && z_erofs_window_batch(win, idx)) {
+		win->data = win->batch->output;
+		win->cur = idx;
+		return (0);
+	}
 	partial = (map->m_flags & EROFS_MAP_PARTIAL_REF) != 0;
 	if (win->sbi->sync_decompress == EROFS_SYNC_DECOMPRESS_FORCE_OFF) {
 		free(win->buf, M_EROFS);
