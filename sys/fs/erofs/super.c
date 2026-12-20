@@ -1156,10 +1156,19 @@ erofs_read_superblock(struct erofs_sb_info *sbi, struct erofs_super_block *dsb)
 	memcpy(dsb, buf.data, sizeof(*dsb));
 	erofs_put_metabuf(&buf);
 
-	if (le32toh(dsb->magic) != EROFS_SUPER_MAGIC_V1)
+	if (le32toh(dsb->magic) != EROFS_SUPER_MAGIC_V1) {
+		vfs_mount_error(sbi->mnt,
+		    "erofs: bad magic 0x%08x, 0x%08x expected",
+		    (unsigned int)le32toh(dsb->magic),
+		    (unsigned int)EROFS_SUPER_MAGIC_V1);
 		return (EINVAL);
-	if (dsb->blkszbits < 9 || dsb->blkszbits > PAGE_SHIFT)
+	}
+	if (dsb->blkszbits < 9 || dsb->blkszbits > PAGE_SHIFT) {
+		vfs_mount_error(sbi->mnt,
+		    "erofs: block size bits %u is outside [9, %u]",
+		    (unsigned int)dsb->blkszbits, (unsigned int)PAGE_SHIFT);
 		return (EINVAL);
+	}
 	sbi->blkszbits = dsb->blkszbits;
 	sbi->block_size = 1u << sbi->blkszbits;
 	if ((sbi->dif0.fsoff & (sbi->block_size - 1)) != 0) {
@@ -1192,8 +1201,15 @@ erofs_read_superblock(struct erofs_sb_info *sbi, struct erofs_super_block *dsb)
 		return (EINVAL);
 	}
 	sbi->sb_size = 128 + dsb->sb_extslots * EROFS_SB_EXTSLOT_SIZE;
-	if (sbi->sb_size > PAGE_SIZE - EROFS_SUPER_OFFSET)
+	if (sbi->sb_size > PAGE_SIZE - EROFS_SUPER_OFFSET) {
+		vfs_mount_error(sbi->mnt,
+		    "erofs: superblock size %u exceeds the %u available at "
+		    "offset %u",
+		    (unsigned int)sbi->sb_size,
+		    (unsigned int)(PAGE_SIZE - EROFS_SUPER_OFFSET),
+		    (unsigned int)EROFS_SUPER_OFFSET);
 		return (EINVAL);
+	}
 	sbi->meta_blkaddr = le32toh(dsb->meta_blkaddr);
 	sbi->xattr_blkaddr = le32toh(dsb->xattr_blkaddr);
 	sbi->xattr_prefix_start = le32toh(dsb->xattr_prefix_start);
