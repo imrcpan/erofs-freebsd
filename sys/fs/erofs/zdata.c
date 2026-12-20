@@ -1237,7 +1237,7 @@ z_erofs_window_batch(struct z_erofs_window *win, unsigned int idx)
 	const struct erofs_map_blocks *first, *map;
 	struct taskqueue *tq;
 	size_t bytes, capacity, off;
-	unsigned int i, lanes, submitted;
+	unsigned int coded, i, lanes, submitted;
 	int limit;
 	uint8_t priority;
 
@@ -1255,28 +1255,38 @@ z_erofs_window_batch(struct z_erofs_window *win, unsigned int idx)
 					win->batch->capacity;
 	off = first->m_pa - win->run_pa;
 	bytes = 0;
+	coded = 0;
 	for (i = idx; i < win->nmaps; i++) {
 		map = &win->maps[i];
 		if (map->m_flags != EROFS_MAP_MAPPED ||
 		    map->m_deviceid != win->run_dev ||
-		    map->m_algorithmformat != first->m_algorithmformat ||
+		    (map->m_algorithmformat != first->m_algorithmformat &&
+			map->m_algorithmformat !=
+			    Z_EROFS_COMPRESSION_SHIFTED) ||
 		    map->m_pa < win->run_pa || map->m_pa - win->run_pa != off ||
 		    map->m_plen == 0 || map->m_plen > win->run_len - off ||
 		    map->m_la < first->m_la ||
 		    map->m_la - first->m_la != bytes ||
 		    map->m_llen > capacity - bytes)
 			break;
+		/* Plain slices need no decoder and must fit their input. */
+		if (map->m_algorithmformat == Z_EROFS_COMPRESSION_SHIFTED) {
+			if (map->m_llen > map->m_plen)
+				break;
+		} else
+			coded++;
 		off += map->m_plen;
 		bytes += map->m_llen;
 	}
 	/* LZMA is slow enough, so we can parallel decompress for only 2
 	 * extents. */
-	if (idx == 0 && first->m_la == 0 && bytes == win->vi->size &&
+	if (idx == 0 && coded == i && first->m_la == 0 &&
+	    bytes == win->vi->size &&
 	    first->m_algorithmformat == Z_EROFS_COMPRESSION_LZMA) {
 		if (i < 2 || bytes < 16 * 1024)
 			return (false);
 		limit = MIN(limit, (int)i);
-	} else if (i - idx < 4 || bytes < 48 * 1024 ||
+	} else if (coded < 4 || bytes < 48 * 1024 ||
 	    (first->m_algorithmformat == Z_EROFS_COMPRESSION_LZ4 &&
 		bytes < 256 * 1024))
 		return (false);
