@@ -449,8 +449,11 @@ erofs_parse_acl_options(struct mount *mp, bool default_enabled, bool *enabledp)
 #ifdef UFS_ACL
 		enabled = strcmp(opt->name, "acl") == 0;
 #else
-		vfs_mount_error(mp, "erofs: POSIX ACL support is not built");
-		return (EOPNOTSUPP);
+		if (strcmp(opt->name, "acl") == 0) {
+			vfs_mount_error(mp,
+			    "erofs: POSIX ACL support is not built");
+			return (EOPNOTSUPP);
+		}
 #endif
 	}
 #ifndef UFS_ACL
