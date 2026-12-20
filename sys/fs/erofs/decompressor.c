@@ -165,6 +165,7 @@ z_erofs_decompress(struct erofs_sb_info *sbi,
 	const uint8_t *src;
 	uint8_t algorithm;
 	size_t padding, padding_limit;
+	int error;
 
 	algorithm = map->m_algorithmformat;
 	if (algorithm >= nitems(z_erofs_decomp) ||
@@ -182,8 +183,10 @@ z_erofs_decompress(struct erofs_sb_info *sbi,
 		.partial_decoding = partial,
 	};
 	if (algorithm == Z_EROFS_COMPRESSION_SHIFTED ||
-	    algorithm == Z_EROFS_COMPRESSION_INTERLACED)
-		return (decompressor->decompress(&rq));
+	    algorithm == Z_EROFS_COMPRESSION_INTERLACED) {
+		error = decompressor->decompress(&rq);
+		goto fail;
+	}
 
 	src = src0;
 	if (map->m_algorithmformat != Z_EROFS_COMPRESSION_LZ4 ||
@@ -193,12 +196,22 @@ z_erofs_decompress(struct erofs_sb_info *sbi,
 		for (padding = 0; padding < padding_limit && src[padding] == 0;
 		    padding++)
 			;
-		if (padding == padding_limit)
-			return (EINTEGRITY);
+		if (padding == padding_limit) {
+			error = EINTEGRITY;
+			goto fail;
+		}
 		src += padding;
 		srclen -= padding;
 	}
 	rq.in = src;
 	rq.inputsize = srclen;
-	return (decompressor->decompress(&rq));
+	error = decompressor->decompress(&rq);
+fail:
+	if (error == EINTEGRITY)
+		error = erofs_corrupt(sbi, EROFS_NID_NONE,
+		    "cannot decompress %ju bytes at device %u offset %ju "
+		    "(algorithm %u)",
+		    map->m_plen, map->m_deviceid, map->m_pa,
+		    map->m_algorithmformat);
+	return (error);
 }
