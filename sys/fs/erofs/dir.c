@@ -246,6 +246,7 @@ erofs_readdir_block(struct vnode *vp, struct uio *uio, int *eofflag,
 	struct dirent d;
 	uint64_t *cookiebuf;
 	size_t cookie_count;
+	size_t max_entries;
 	char *blk;
 	erofs_off_t block_off;
 	uint64_t logical_off;
@@ -270,6 +271,9 @@ erofs_readdir_block(struct vnode *vp, struct uio *uio, int *eofflag,
 		if (uio->uio_resid > 0) {
 			cookie_count = (size_t)uio->uio_resid /
 			    GENERIC_MINDIRSIZ;
+			max_entries = dir->size / sizeof(struct erofs_dirent) +
+			    1;
+			cookie_count = MIN(cookie_count, max_entries);
 			cookie_count = MIN(cookie_count, (size_t)INT_MAX);
 		}
 		uiodir.ncookies = (int)cookie_count;
