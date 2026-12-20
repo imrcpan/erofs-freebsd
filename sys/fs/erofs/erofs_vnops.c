@@ -685,10 +685,27 @@ erofs_ioctl(struct vop_ioctl_args *ap)
 static int
 erofs_readdir(struct vop_readdir_args *ap)
 {
-	if (ap->a_vp->v_type != VDIR)
+	struct mount *mp;
+	struct vnode *vp;
+	int error, ltype;
+
+	vp = ap->a_vp;
+	if (vp->v_type != VDIR)
 		return (ENOTDIR);
-	return (erofs_readdir_block(ap->a_vp, ap->a_uio, ap->a_eofflag,
-	    ap->a_ncookies, ap->a_cookies));
+	mp = vp->v_mount;
+	error = vfs_busy(mp, MBF_NOWAIT);
+	if (error != 0)
+		return (error);
+	vhold(vp);
+	/* Unlock across vn_rdwr() to avoid erofs -> backing-file LOR. */
+	ltype = VOP_ISLOCKED(vp);
+	VOP_UNLOCK(vp);
+	error = erofs_readdir_block(vp, ap->a_uio, ap->a_eofflag,
+	    ap->a_ncookies, ap->a_cookies);
+	vn_lock(vp, ltype | LK_RETRY);
+	vdrop(vp);
+	vfs_unbusy(mp);
+	return (error);
 }
 
 static int
