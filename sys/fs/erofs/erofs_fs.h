@@ -464,6 +464,8 @@ erofs_check_ondisk_layout_definitions(void)
 	BUILD_BUG_ON(sizeof(struct erofs_inode_chunk_index) !=
 	    sizeof(struct z_erofs_lcluster_index));
 	BUILD_BUG_ON(sizeof(struct erofs_deviceslot) != 128);
+	BUILD_BUG_ON((4U << Z_EROFS_ADVISE_EXTRECSZ_MASK) >
+	    sizeof(struct z_erofs_extent));
 
 	/* exclude old compiler versions like gcc 7.5.0 */
 	BUILD_BUG_ON(
