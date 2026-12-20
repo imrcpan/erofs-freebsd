@@ -30,9 +30,10 @@
 SYSCTL_DECL(_vfs_erofs);
 
 #define EROFS_Z_READAHEAD_DEFAULT 32
-static int erofs_z_readahead = EROFS_Z_READAHEAD_DEFAULT;
+#define EROFS_Z_READAHEAD_STREAM  ((1024 * 1024) / PAGE_SIZE)
+static int erofs_z_readahead = -1;
 SYSCTL_INT(_vfs_erofs, OID_AUTO, z_readahead, CTLFLAG_RWTUN, &erofs_z_readahead,
-    0, "Pages to read ahead on a sequential compressed read");
+    0, "Compressed readahead pages (-1: adaptive, 0: disabled)");
 
 enum z_erofs_cache_lookup {
 	Z_EROFS_CACHE_BYPASS,
@@ -1332,7 +1333,9 @@ z_erofs_getpages(struct vnode *vp, vm_page_t *ma, int count, int *rbehind,
 	struct erofs_inode *vi;
 	vm_object_t obj;
 	erofs_off_t pos, reqend, target;
+	uint64_t hint;
 	vm_pindex_t last;
+	bool stream;
 	int ahead, ahead_hint, behind, error, i;
 
 	if (VN_IS_DOOMED(vp))
@@ -1349,8 +1352,19 @@ z_erofs_getpages(struct vnode *vp, vm_page_t *ma, int count, int *rbehind,
 
 	reqend = MIN(IDX_TO_OFF(last + 1), vi->size);
 	ahead_hint = rahead != NULL ? *rahead : 0;
-	if (ahead_hint == 0 && erofs_z_readahead > 0 && pos == vi->z_ra_end)
-		ahead_hint = MIN(erofs_z_readahead, 8192);
+	hint = atomic_load_64(&vi->z_ra_hint);
+	stream = false;
+	if (ahead_hint == 0 && (hint >> 1) == ma[0]->pindex) {
+		ahead_hint = erofs_z_readahead;
+		if (ahead_hint == -1) {
+			stream = rahead == NULL && pos != 0 &&
+			    !vm_page_count_min();
+			ahead_hint = stream && (hint & 1) != 0 ?
+			    EROFS_Z_READAHEAD_STREAM :
+			    EROFS_Z_READAHEAD_DEFAULT;
+		} else
+			ahead_hint = MIN(MAX(ahead_hint, 0), 8192);
+	}
 	target = ahead_hint > 0 ?
 	    MIN(IDX_TO_OFF(last + 1 + ahead_hint), vi->size) :
 	    reqend;
@@ -1377,8 +1391,10 @@ z_erofs_getpages(struct vnode *vp, vm_page_t *ma, int count, int *rbehind,
 		*rbehind = MIN(*rbehind, behind);
 	if (rahead != NULL)
 		*rahead = MIN(*rahead, ahead);
-	/* Races only affect readahead. */
-	vi->z_ra_end = MIN(IDX_TO_OFF(last + 1 + ahead), vi->size);
+	hint = ((uint64_t)last + 1 + ahead) << 1;
+	if (stream && ahead >= ahead_hint)
+		hint |= 1;
+	atomic_store_64(&vi->z_ra_hint, hint);
 	VM_CNT_INC(v_vnodein);
 	VM_CNT_ADD(v_vnodepgsin, count + behind + ahead);
 	return (VM_PAGER_OK);
