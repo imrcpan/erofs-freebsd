@@ -841,6 +841,13 @@ erofs_vget_raw(struct mount *mp, erofs_nid_t nid, int flags, struct vnode **vpp)
 
 	sbi = MTOE(mp);
 	vi = uma_zalloc_smr(erofs_inode_zone, M_WAITOK | M_ZERO);
+	vi->nid = nid;
+	error = erofs_read_inode(sbi, nid, vi);
+	if (error != 0) {
+		uma_zfree_smr(erofs_inode_zone, vi);
+		*vpp = NULL;
+		return (error);
+	}
 	error = getnewvnode("erofs", mp, &erofs_vnodeops, &vp);
 	if (error != 0) {
 		uma_zfree_smr(erofs_inode_zone, vi);
@@ -848,7 +855,6 @@ erofs_vget_raw(struct mount *mp, erofs_nid_t nid, int flags, struct vnode **vpp)
 		return (error);
 	}
 	vp->v_data = vi;
-	vi->nid = nid;
 	lockmgr(vp->v_vnlock, LK_EXCLUSIVE, NULL);
 	error = insmntque(vp, mp);
 	if (error != 0) {
@@ -861,13 +867,6 @@ erofs_vget_raw(struct mount *mp, erofs_nid_t nid, int flags, struct vnode **vpp)
 	if (error != 0 || *vpp != NULL)
 		return (error);
 
-	error = erofs_read_inode(sbi, nid, vi);
-	if (error != 0) {
-		*vpp = NULL;
-		vgone(vp);
-		vput(vp);
-		return (error);
-	}
 	erofs_xattr_cache_init(vi);
 	erofs_fill_vnode(sbi, vp, vi);
 	vn_set_state(vp, VSTATE_CONSTRUCTED);
