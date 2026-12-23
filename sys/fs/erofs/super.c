@@ -53,9 +53,9 @@ static int erofs_err_curpps;
 static const char *
 erofs_mntonname(const struct erofs_sb_info *sbi)
 {
-	if (sbi == NULL || sbi->mnt == NULL)
+	if (sbi == NULL || sbi->mntonname[0] == '\0')
 		return ("?");
-	return (sbi->mnt->mnt_stat.f_mntonname);
+	return (sbi->mntonname);
 }
 
 void
@@ -143,6 +143,8 @@ static const char *erofs_opts[] = {
 	"export",
 	"from",
 	"dir_ra_bytes",
+	"domain_id",
+	"inode_share",
 	"directio",
 	"cache_strategy",
 	"sync_decompress",
@@ -166,6 +168,63 @@ static vfs_root_t erofs_root;
 static vfs_statfs_t erofs_statfs;
 static vfs_unmount_t erofs_unmount;
 static vfs_fhtovp_t erofs_fhtovp;
+
+static int
+erofs_parse_ishare_options(struct mount *mp, bool *requestedp,
+    bool *request_presentp, char **domain_idp, size_t *domain_id_lenp,
+    bool *domain_presentp)
+{
+	struct vfsopt *opt, *domain_opt;
+	bool request_present, domain_present;
+	size_t domain_len;
+
+	*requestedp = false;
+	*request_presentp = false;
+	*domain_idp = NULL;
+	*domain_id_lenp = 0;
+	*domain_presentp = false;
+	request_present = false;
+	domain_present = false;
+	domain_opt = NULL;
+	TAILQ_FOREACH(opt, mp->mnt_optnew, link) {
+		if (strcmp(opt->name, "inode_share") == 0) {
+			if (opt->value != NULL || opt->len != 0) {
+				vfs_mount_error(mp,
+				    "erofs: inode_share takes no value");
+				return (EINVAL);
+			}
+			request_present = true;
+			*requestedp = true;
+		} else if (strcmp(opt->name, "domain_id") == 0) {
+			domain_present = true;
+			domain_opt = opt;
+		}
+	}
+	*request_presentp = request_present;
+	*domain_presentp = domain_present;
+	if (request_present != domain_present) {
+		vfs_mount_error(mp,
+		    "erofs: inode_share and domain_id must be specified "
+		    "together");
+		return (EINVAL);
+	}
+	if (!domain_present)
+		return (0);
+	if (domain_opt->value == NULL || domain_opt->len <= 0 ||
+	    ((char *)domain_opt->value)[domain_opt->len - 1] != '\0') {
+		vfs_mount_error(mp, "erofs: domain_id requires a string value");
+		return (EINVAL);
+	}
+	domain_len = (size_t)domain_opt->len - 1;
+	if (strnlen(domain_opt->value, domain_len + 1) != domain_len) {
+		vfs_mount_error(mp, "erofs: domain_id is not a single string");
+		return (EINVAL);
+	}
+	*domain_idp = malloc((size_t)domain_opt->len, M_EROFS, M_WAITOK);
+	memcpy(*domain_idp, domain_opt->value, (size_t)domain_opt->len);
+	*domain_id_lenp = domain_len;
+	return (0);
+}
 
 static int
 erofs_parse_fsoffset(struct mount *mp, uint64_t *fsoffsetp, bool *presentp)
@@ -882,6 +941,24 @@ erofs_drop_internal_inodes(struct erofs_sb_info *sbi)
 		free(sbi->packed_inode, M_EROFS);
 }
 
+int
+erofs_sb_free_deferred(struct erofs_sb_info *sbi)
+{
+	if (sbi == NULL)
+		return (0);
+	z_erofs_extent_cache_fini(sbi);
+	z_erofs_stream_pool_fini(sbi);
+	erofs_xattr_prefixes_cleanup(sbi);
+	erofs_drop_internal_inodes(sbi);
+	erofs_free_dev_context(sbi);
+	erofs_release_device_info(&sbi->dif0);
+	erofs_management_fini(sbi);
+	free(sbi->domain_id, M_EROFS);
+	mtx_destroy(&sbi->ishare_lock);
+	free(sbi, M_EROFS);
+	return (0);
+}
+
 static int
 erofs_sb_free(struct erofs_sb_info *sbi)
 {
@@ -892,14 +969,7 @@ erofs_sb_free(struct erofs_sb_info *sbi)
 	error = erofs_unregister_sysfs(sbi);
 	if (error != 0)
 		return (error);
-	z_erofs_extent_cache_fini(sbi);
-	z_erofs_stream_pool_fini(sbi);
-	erofs_xattr_prefixes_cleanup(sbi);
-	erofs_drop_internal_inodes(sbi);
-	erofs_free_dev_context(sbi);
-	erofs_release_device_info(&sbi->dif0);
-	erofs_management_fini(sbi);
-	free(sbi, M_EROFS);
+	erofs_ishare_mount_detach(sbi);
 	return (0);
 }
 
@@ -1214,6 +1284,7 @@ erofs_read_superblock(struct erofs_sb_info *sbi, struct erofs_super_block *dsb)
 	sbi->xattr_blkaddr = le32toh(dsb->xattr_blkaddr);
 	sbi->xattr_prefix_start = le32toh(dsb->xattr_prefix_start);
 	sbi->xattr_prefix_count = dsb->xattr_prefix_count;
+	sbi->ishare_xattr_prefix_id = dsb->ishare_xattr_prefix_id;
 	sbi->xattr_filter_reserved = dsb->xattr_filter_reserved;
 	erofs_sb_blocks_root(dsb, sbi->feature_incompat, &sbi->blocks,
 	    &sbi->root_nid);
@@ -1256,7 +1327,8 @@ erofs_read_superblock(struct erofs_sb_info *sbi, struct erofs_super_block *dsb)
 static int
 erofs_mountfs(struct erofs_device_info *primary, struct mount *mp,
     const struct erofs_device_arg *args, unsigned int arg_count,
-    bool xattr_user_enabled, bool acl_enabled, bool directio_enabled)
+    bool xattr_user_enabled, bool acl_enabled, bool directio_enabled,
+    bool ishare_requested, char *domain_id, size_t domain_id_len)
 {
 	struct erofs_sb_info *sbi;
 	struct erofs_inode root;
@@ -1265,10 +1337,18 @@ erofs_mountfs(struct erofs_device_info *primary, struct mount *mp,
 	int cleanup_error, error;
 
 	sbi = malloc(sizeof(*sbi), M_EROFS, M_WAITOK | M_ZERO);
+	erofs_ishare_sbi_init(sbi);
 	sbi->mnt = mp;
+	strlcpy(sbi->mntonname, mp->mnt_stat.f_mntonname,
+	    sizeof(sbi->mntonname));
+	sbi->ishare_requested = ishare_requested;
+	sbi->domain_id = domain_id;
+	sbi->domain_id_len = domain_id_len;
 	erofs_management_init(sbi);
 	sbi->opt.cache_strategy = EROFS_ZIP_CACHE_READAROUND;
 	sbi->sync_decompress = EROFS_SYNC_DECOMPRESS_AUTO;
+	if (ishare_requested)
+		set_opt(&sbi->opt, INODE_SHARE);
 	error = erofs_parse_zip_mount_options(mp, &sbi->opt,
 	    &sbi->sync_decompress, &cache_present, &sync_present,
 	    &priority_present);
@@ -1325,6 +1405,22 @@ erofs_mountfs(struct erofs_device_info *primary, struct mount *mp,
 	error = erofs_xattr_prefixes_init(sbi);
 	if (error != 0)
 		goto fail;
+	if (ishare_requested) {
+		if (!erofs_sb_has_ishare_xattrs(sbi)) {
+			log(LOG_INFO,
+			    "on-disk ishare xattrs not found. "
+			    "Turning off inode_share.\n");
+			clear_opt(&sbi->opt, INODE_SHARE);
+			vfs_deleteopt(mp->mnt_optnew, "inode_share");
+			vfs_deleteopt(mp->mnt_optnew, "domain_id");
+		} else if (!erofs_ishare_prefix_id_valid(sbi)) {
+			vfs_mount_error(mp,
+			    "erofs: ishare xattr prefix id %u is out of range",
+			    sbi->ishare_xattr_prefix_id);
+			error = EINTEGRITY;
+			goto fail;
+		}
+	}
 
 	mp->mnt_data = sbi;
 	vfs_getnewfsid(mp);
@@ -1357,12 +1453,14 @@ erofs_mount(struct mount *mp)
 	struct erofs_device_info primary;
 	struct erofs_sb_info *sbi;
 	struct erofs_sb_info_opts next_opt;
-	char *fspec;
+	char *domain_id, *fspec;
+	size_t domain_id_len;
 	uint64_t fsoffset, new_dir_ra;
 	unsigned int next_sync;
 	unsigned int arg_count;
 	bool directio_enabled, directio_present;
 	bool fsoffset_present, xattr_user_enabled, acl_enabled;
+	bool inode_share, inode_share_present, domain_id_present;
 	bool cache_present, sync_present, priority_present, dir_ra_present;
 	int error, len;
 
@@ -1375,6 +1473,28 @@ erofs_mount(struct mount *mp)
 			return (EINVAL);
 		if (mp->mnt_flag & MNT_RELOAD)
 			return (EOPNOTSUPP);
+		error = erofs_parse_ishare_options(mp, &inode_share,
+		    &inode_share_present, &domain_id, &domain_id_len,
+		    &domain_id_present);
+		if (error != 0)
+			goto update_fail;
+		if (inode_share_present) {
+			bool unchanged;
+
+			unchanged = inode_share == sbi->ishare_requested &&
+			    domain_id_len == sbi->domain_id_len &&
+			    (domain_id_len == 0 ||
+				memcmp(domain_id, sbi->domain_id,
+				    domain_id_len) == 0);
+			free(domain_id, M_EROFS);
+			if (!unchanged) {
+				vfs_mount_error(mp,
+				    "erofs: inode_share and domain_id cannot "
+				    "change on update");
+				error = EOPNOTSUPP;
+				goto update_fail;
+			}
+		}
 		error = erofs_reject_device_update(mp);
 		if (error != 0)
 			return (error);
@@ -1452,9 +1572,16 @@ erofs_mount(struct mount *mp)
 	}
 	args = NULL;
 	arg_count = 0;
+	domain_id = NULL;
+	domain_id_len = 0;
+	error = erofs_parse_ishare_options(mp, &inode_share,
+	    &inode_share_present, &domain_id, &domain_id_len,
+	    &domain_id_present);
+	if (error != 0)
+		goto out_args;
 	error = erofs_parse_device_options(mp, &args, &arg_count);
 	if (error != 0)
-		return (error);
+		goto out_args;
 	if (vfs_filteropt(mp->mnt_optnew, erofs_opts) != 0) {
 		error = EINVAL;
 		goto out_args;
@@ -1485,13 +1612,19 @@ erofs_mount(struct mount *mp)
 	primary.fsoff = fsoffset;
 	erofs_update_iosize_max(mp, &primary);
 	error = erofs_mountfs(&primary, mp, args, arg_count, xattr_user_enabled,
-	    acl_enabled, directio_enabled);
+	    acl_enabled, directio_enabled, inode_share, domain_id,
+	    domain_id_len);
+	domain_id = NULL;
 	if (error != 0)
 		erofs_release_device_info(&primary);
 out_args:
 	erofs_free_device_args(args, arg_count);
+	free(domain_id, M_EROFS);
 	if (error != 0)
 		return (error);
+	sbi = MTOE(mp);
+	strlcpy(sbi->mntonname, mp->mnt_stat.f_mntonname,
+	    sizeof(sbi->mntonname));
 	vfs_mountedfrom(mp, fspec);
 	return (erofs_statfs(mp, &mp->mnt_stat));
 }
@@ -1541,11 +1674,11 @@ erofs_unmount(struct mount *mp, int mntflags)
 	error = vflush(mp, 0, flags, curthread);
 	if (error != 0)
 		return (error);
-	error = erofs_sb_free(sbi);
-	if (error != 0) {
+	error = erofs_unregister_sysfs(sbi);
+	if (error != 0)
 		return (error);
-	}
 	mp->mnt_data = NULL;
+	erofs_ishare_mount_detach(sbi);
 	return (0);
 }
 
@@ -1589,7 +1722,39 @@ static struct vfsops erofs_vfsops = {
 	.vfs_unmount = erofs_unmount,
 	.vfs_vget = erofs_vget,
 };
-VFS_SET(erofs_vfsops, erofs, VFCF_READONLY);
+
+static int
+erofs_modevent(module_t mod, int type, void *data)
+{
+	int error;
+
+	if (type != MOD_UNLOAD)
+		return (vfs_modevent(mod, type, data));
+	error = erofs_ishare_module_unload_prepare();
+	if (error != 0)
+		return (error);
+	error = vfs_modevent(mod, type, data);
+	if (error != 0) {
+		erofs_ishare_module_unload_abort();
+		return (error);
+	}
+	erofs_ishare_module_unload_commit();
+	return (0);
+}
+
+static struct vfsconf erofs_vfsconf = {
+	.vfc_version = VFS_VERSION,
+	.vfc_name = "erofs",
+	.vfc_vfsops = &erofs_vfsops,
+	.vfc_typenum = -1,
+	.vfc_flags = VFCF_READONLY,
+};
+static moduledata_t erofs_mod = {
+	"erofs",
+	erofs_modevent,
+	&erofs_vfsconf,
+};
+DECLARE_MODULE(erofs, erofs_mod, SI_SUB_VFS, SI_ORDER_MIDDLE);
 #ifdef UFS_ACL
 MODULE_DEPEND(erofs, acl_posix1e, 1, 1, 1);
 #endif

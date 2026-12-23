@@ -15,6 +15,7 @@ SRCS=	opt_ufs.h \
 	erofs_vnops.c \
 	erofs_zutil.c \
 	fileio.c \
+	ishare.c \
 	inode.c \
 	namei.c \
 	super.c \

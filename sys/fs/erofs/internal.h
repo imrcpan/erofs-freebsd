@@ -151,7 +151,8 @@ _Static_assert(PAGE_SHIFT <= 16, "EROFS block sizes are at most 64 KiB");
 
 #define EROFS_MOUNT_POSIX_ACL  0x00000020
 #define EROFS_MOUNT_XATTR_USER 0x00000080
-#define EROFS_MOUNT_DIRECT_IO  0x00000100
+#define EROFS_MOUNT_DIRECT_IO	0x00000100
+#define EROFS_MOUNT_INODE_SHARE 0x00000200
 
 #define clear_opt(opt, option) ((opt)->mount_opt &= ~EROFS_MOUNT_##option)
 #define set_opt(opt, option)   ((opt)->mount_opt |= EROFS_MOUNT_##option)
@@ -357,6 +358,7 @@ struct erofs_stream_pool {
 
 struct erofs_sb_info {
 	struct mount *mnt;
+	char mntonname[MNAMELEN];
 	struct erofs_device_info dif0;
 	struct mtx control_lock;
 	struct sysctl_ctx_list sysctl_ctx;
@@ -393,6 +395,10 @@ struct erofs_sb_info {
 	uint32_t feature_incompat;
 
 	struct erofs_sb_info_opts opt;
+	bool ishare_requested;
+	uint8_t ishare_xattr_prefix_id;
+	char *domain_id;
+	size_t domain_id_len;
 	uint16_t available_compr_algs;
 	uint32_t lzma_dict_size;
 	uint8_t zstd_windowlog;
@@ -424,6 +430,9 @@ struct erofs_sb_info {
 	LIST_ENTRY(erofs_sb_info) stream_pool_link;
 	bool stream_pool_initialized;
 	volatile u_long xattr_cache_resident;
+	struct mtx ishare_lock;
+	u_int ishare_refs;
+	bool ishare_unmounting;
 };
 
 #define MTOE(mp) ((struct erofs_sb_info *)(mp)->mnt_data)
@@ -452,6 +461,20 @@ EROFS_FEATURE_FUNCS(sb_chksum, compat, COMPAT_SB_CHKSUM)
 EROFS_FEATURE_FUNCS(xattr_filter, compat, COMPAT_XATTR_FILTER)
 EROFS_FEATURE_FUNCS(shared_ea_in_metabox, compat, COMPAT_SHARED_EA_IN_METABOX)
 EROFS_FEATURE_FUNCS(plain_xattr_pfx, compat, COMPAT_PLAIN_XATTR_PFX)
+EROFS_FEATURE_FUNCS(ishare_xattrs, compat, COMPAT_ISHARE_XATTRS)
+
+static inline bool
+erofs_ishare_prefix_id_valid(const struct erofs_sb_info *sbi)
+{
+	uint8_t id;
+
+	id = sbi->ishare_xattr_prefix_id;
+	if ((id & EROFS_XATTR_LONG_PREFIX) != 0)
+		return (erofs_sb_has_xattr_prefixes(sbi) &&
+		    (id & EROFS_XATTR_LONG_PREFIX_MASK) <
+			sbi->xattr_prefix_count);
+	return (id != 0 && id <= EROFS_XATTR_INDEX_SECURITY);
+}
 
 static inline bool
 erofs_sb_has_xattr_filter_v1(const struct erofs_sb_info *sbi)
@@ -613,6 +636,18 @@ int erofs_read_metadata_range(struct erofs_sb_info *sbi, erofs_nid_t nid,
 /* Logical mapping and file data. */
 int erofs_map_blocks(struct erofs_sb_info *sbi, struct erofs_inode *vi,
     struct erofs_map_blocks *map);
+
+/* inode_share shared VM object and deferred mount-state lifetime. */
+void erofs_ishare_sbi_init(struct erofs_sb_info *sbi);
+void erofs_ishare_mount_detach(struct erofs_sb_info *sbi);
+void erofs_ishare_sbi_release(struct erofs_sb_info *sbi);
+int erofs_ishare_attach(struct vnode *vp, bool *attachedp);
+void erofs_ishare_detach(struct vnode *vp);
+int erofs_ishare_module_unload_prepare(void);
+void erofs_ishare_module_unload_abort(void);
+void erofs_ishare_module_unload_commit(void);
+int erofs_ishare_read(struct vnode *vp, struct uio *uio, int ioflag);
+int erofs_sb_free_deferred(struct erofs_sb_info *sbi);
 int erofs_read_data(struct erofs_sb_info *sbi, struct erofs_inode *vi,
     erofs_off_t loff, size_t len, void **bufp);
 int erofs_read_data_readahead(struct erofs_sb_info *sbi, struct erofs_inode *vi,

@@ -286,16 +286,16 @@ erofs_xattr_load_body_uncached(struct erofs_sb_info *sbi,
 		return (error);
 	body = buf.data;
 	ih = (struct erofs_xattr_ibody_header *)body;
-	if (vi->xattr_isize == sizeof(*ih)) {
-		error = EOPNOTSUPP;
-		goto fail;
-	}
 	header_size = sizeof(*ih) + sizeof(uint32_t) * ih->h_shared_count;
 	if (header_size > vi->xattr_isize) {
 		error = erofs_corrupt(sbi, vi->nid,
 		    "%u shared xattr ids do not fit the xattr area of %zu "
 		    "bytes",
 		    ih->h_shared_count, (size_t)vi->xattr_isize);
+		goto fail;
+	}
+	if (vi->xattr_isize == sizeof(*ih)) {
+		error = EOPNOTSUPP;
 		goto fail;
 	}
 	*bodybuf = buf;
@@ -562,6 +562,114 @@ erofs_getxattr_foreach(struct erofs_xattr_iter *it,
 		return (ENOATTR);
 	return (erofs_xattr_move(entry->e_name + entry->e_name_len, value_size,
 	    it->uio, it->sizep));
+}
+
+static int erofs_xattr_load_body(struct erofs_sb_info *, struct erofs_inode *,
+    struct erofs_buf *, struct erofs_xattr_ibody_header **, size_t *);
+
+static int
+erofs_xattr_copy_ishare_entry(struct erofs_xattr_entry *entry, size_t remaining,
+    uint8_t prefix_id, void **valuep, size_t *sizep)
+{
+	void *value;
+	size_t value_size;
+	int error;
+
+	error = erofs_xattr_validate_entry(entry, remaining, NULL, &value_size);
+	if (error != 0)
+		return (error);
+	if (entry->e_name_index != prefix_id)
+		return (ENOATTR);
+	if (entry->e_name_len != 0)
+		return (ENOATTR);
+	value = malloc(MAX(value_size, (size_t)1), M_EROFS, M_WAITOK);
+	if (value_size != 0)
+		memcpy(value, entry->e_name + entry->e_name_len, value_size);
+	*valuep = value;
+	*sizep = value_size;
+	return (0);
+}
+
+/*
+ * The on-disk prefix id identifies the complete fingerprint xattr name.
+ * Such an entry has no suffix after the selected prefix.
+ */
+int
+erofs_get_ishare_fingerprint(struct vnode *vp, void **valuep, size_t *sizep)
+{
+	struct erofs_buf body = EROFS_BUF_INITIALIZER;
+	struct erofs_buf entrybuf = EROFS_BUF_INITIALIZER;
+	struct erofs_sb_info *sbi;
+	struct erofs_inode *vi;
+	struct erofs_xattr_ibody_header *ih;
+	struct erofs_xattr_entry *entry;
+	char *cursor;
+	size_t entry_size, header_size, remaining, value_size;
+	uint32_t shared_id;
+	uint8_t prefix_id;
+	int error;
+
+	*valuep = NULL;
+	*sizep = 0;
+	sbi = MTOE(vp->v_mount);
+	vi = VTOE(vp);
+	if (!erofs_sb_has_ishare_xattrs(sbi))
+		return (EOPNOTSUPP);
+	prefix_id = sbi->ishare_xattr_prefix_id;
+	if (!erofs_ishare_prefix_id_valid(sbi))
+		return (erofs_corrupt(sbi, vi->nid,
+		    "ishare xattr prefix id %u is out of range", prefix_id));
+	if (vi->xattr_isize == 0)
+		return (ENOATTR);
+	error = erofs_xattr_load_body(sbi, vi, &body, &ih, &header_size);
+	if (error == EOPNOTSUPP)
+		return (ENOATTR);
+	if (error != 0)
+		return (error);
+
+	remaining = vi->xattr_isize - header_size;
+	cursor = (char *)body.data + header_size;
+	while (remaining != 0) {
+		entry = (struct erofs_xattr_entry *)cursor;
+		error = erofs_xattr_validate_entry(entry, remaining,
+		    &entry_size, &value_size);
+		if (error != 0) {
+			error = erofs_corrupt(sbi, vi->nid,
+			    "invalid xattr entry while reading ishare fingerprint");
+			goto out;
+		}
+		error = erofs_xattr_copy_ishare_entry(entry, remaining,
+		    prefix_id, valuep, sizep);
+		if (error == 0)
+			goto out;
+		if (error != ENOATTR)
+			goto out;
+		cursor += entry_size;
+		remaining -= entry_size;
+	}
+	for (uint8_t i = 0; i < ih->h_shared_count; i++) {
+		shared_id = le32toh(ih->h_shared_xattrs[i]);
+		error = erofs_xattr_load_shared_entry(sbi, shared_id, &entrybuf,
+		    NULL);
+		if (error != 0)
+			goto out;
+		entry = entrybuf.data;
+		entry_size = erofs_xattr_entry_size(entry);
+		error = erofs_xattr_copy_ishare_entry(entry, entry_size,
+		    prefix_id, valuep, sizep);
+		erofs_put_metabuf(&entrybuf);
+		if (error != ENOATTR)
+			goto out;
+	}
+	error = ENOATTR;
+out:
+	erofs_put_metabuf(&body);
+	if (error != 0) {
+		free(*valuep, M_EROFS);
+		*valuep = NULL;
+		*sizep = 0;
+	}
+	return (error);
 }
 
 static int

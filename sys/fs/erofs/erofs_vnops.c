@@ -317,6 +317,7 @@ erofs_open(struct vop_open_args *ap)
 {
 	struct vnode *vp;
 	struct erofs_inode *vi;
+	bool attached, upgraded;
 	int error;
 
 	vp = ap->a_vp;
@@ -324,7 +325,23 @@ erofs_open(struct vop_open_args *ap)
 	if (VN_ISDEV(vp))
 		return (EOPNOTSUPP);
 	if (vp->v_type == VREG) {
-		error = vnode_create_vobject(vp, vi->size, ap->a_td);
+		if (test_opt(&MTOE(vp->v_mount)->opt, INODE_SHARE)) {
+			/* Replacing a vnode object requires the exclusive lock.
+			 */
+			upgraded = VOP_ISLOCKED(vp) != LK_EXCLUSIVE;
+			if (upgraded) {
+				error = vn_lock(vp, LK_UPGRADE | LK_RETRY);
+				if (error != 0)
+					return (error);
+			}
+			error = erofs_ishare_attach(vp, &attached);
+			if (error == 0 && !attached)
+				error = vnode_create_vobject(vp, vi->size,
+				    ap->a_td);
+			if (upgraded)
+				(void)vn_lock(vp, LK_DOWNGRADE | LK_RETRY);
+		} else
+			error = vnode_create_vobject(vp, vi->size, ap->a_td);
 		if (error == 0 && (vn_irflag_read(vp) & VIRF_PGREAD) == 0 &&
 		    MTOE(vp->v_mount)->block_size >= PAGE_SIZE &&
 		    !erofs_inode_is_data_compressed(vi->datalayout))
@@ -345,6 +362,11 @@ erofs_read_pgcache(struct vop_read_pgcache_args *ap)
 
 	uio = ap->a_uio;
 	vp = ap->a_vp;
+	if (test_opt(&MTOE(vp->v_mount)->opt, INODE_SHARE)) {
+		error = erofs_ishare_read(vp, uio, ap->a_ioflag);
+		if (error != EJUSTRETURN)
+			return (error);
+	}
 	if (uio->uio_offset < 0 || (ap->a_ioflag & IO_DIRECT) != 0)
 		return (EJUSTRETURN);
 	resid = uio->uio_resid;
@@ -528,8 +550,17 @@ erofs_setattr(struct vop_setattr_args *ap)
 static int
 erofs_read(struct vop_read_args *read_args)
 {
+	int error;
+
 	switch (read_args->a_vp->v_type) {
 	case VREG:
+		if (test_opt(&MTOE(read_args->a_vp->v_mount)->opt,
+			INODE_SHARE)) {
+			error = erofs_ishare_read(read_args->a_vp,
+			    read_args->a_uio, read_args->a_ioflag);
+			if (error != EJUSTRETURN)
+				return (error);
+		}
 		return (erofs_read_file(read_args->a_vp, read_args->a_uio,
 		    read_args->a_ioflag));
 	case VDIR:
@@ -924,6 +955,9 @@ erofs_reclaim(struct vop_reclaim_args *ap)
 
 	vp = ap->a_vp;
 	vi = VTOE(vp);
+	/* vgone only destroys OBJT_VNODE objects; release our dynamic object.
+	 */
+	erofs_ishare_detach(vp);
 	if (vi != NULL) {
 		vfs_hash_remove(vp);
 		vp->v_data = NULL;

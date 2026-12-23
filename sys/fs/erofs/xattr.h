@@ -18,6 +18,8 @@ int erofs_listxattr(struct vnode *vp, int attrnamespace, struct uio *uio,
     size_t *sizep);
 int erofs_getxattr(struct vnode *vp, int attrnamespace, const char *name,
     struct uio *uio, size_t *sizep);
+int erofs_get_ishare_fingerprint(struct vnode *vp, void **valuep,
+    size_t *sizep);
 #ifdef UFS_ACL
 int erofs_get_acl(struct vnode *vp, acl_type_t type, struct acl *aclp);
 #endif
